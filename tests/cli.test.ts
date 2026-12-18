@@ -170,6 +170,7 @@ describe("parseGitHubRemoteUrl", () => {
     ["ssh://git@github.com/acme/widgets.git", "acme/widgets"],
     ["ssh://git@github.com:22/acme/widgets", "acme/widgets"],
     ["  git@github.com:acme/widgets.git\n", "acme/widgets"],
+    ["https://github.com/acme/widgets/tree/main", "acme/widgets"],
   ])("parses %s", (url, slug) => {
     expect(parseGitHubRemoteUrl(url)).toBe(slug);
   });
@@ -181,7 +182,7 @@ describe("parseGitHubRemoteUrl", () => {
     "git@notgithub.com:acme/widgets.git",
     "https://evil.com/github.com/acme/widgets",
     "https://github.com/acme",
-    "https://github.com/acme/widgets/tree/main",
+    "https://github.com/acme/widgets/unknown/extra",
     "acme/widgets",
   ])("rejects %j", url => {
     expect(parseGitHubRemoteUrl(url)).toBeUndefined();
@@ -323,6 +324,24 @@ describe("--offline", () => {
     expect(result.stderr).toMatch(/^skive: skipped \.github\/workflows\/broken\.yml: Invalid workflow YAML/);
     expect(json(result.stdout)).toMatchObject({ workflows: WORKFLOW_PATHS.map(workflowPath => ({ path: workflowPath })) });
   });
+
+  it("reports parse failures instead of claiming no workflow files were found", async () => {
+    const one = await cli(["--offline"], writeFiles(tempDir(), { ".github/workflows/broken.yml": "jobs: [\n" }));
+    expect(one.code).toBe(0);
+    expect(one.stderr).toContain("skive: skipped .github/workflows/broken.yml");
+    expect(one.stdout).toContain("1 workflow file failed to parse; see warnings on stderr.");
+    expect(one.stdout).not.toContain("No workflow files found in .github/workflows.");
+
+    const two = await cli(["--offline", "--diff"], writeFiles(tempDir(), {
+      ".github/workflows/broken.yml": "jobs: [\n",
+      ".github/workflows/also-broken.yaml": "on: [\n",
+    }));
+    expect(two.code).toBe(0);
+    expect(two.stderr).toContain("skive: skipped .github/workflows/broken.yml");
+    expect(two.stderr).toContain("skive: skipped .github/workflows/also-broken.yaml");
+    expect(two.stdout).toContain("2 workflow files failed to parse; see warnings on stderr.");
+    expect(two.stdout).not.toContain("No workflow files found in .github/workflows.");
+  });
 });
 
 describe("--apply", () => {
@@ -458,6 +477,15 @@ describe("bundled dist/cli.js", () => {
     const result = node([link, "--version"]);
     expect(result.status).toBe(0);
     expect(result.stdout).toBe("0.1.0\n");
+  });
+
+  it("runs through a symlink with --preserve-symlinks-main", () => {
+    const link = path.join(tempDir(), "skive");
+    symlinkSync(cliPath, link);
+    const result = node(["--preserve-symlinks-main", link, "--version"]);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("0.1.0\n");
+    expect(result.stderr).toBe("");
   });
 
   it("exits 1 with a message on invalid arguments", () => {

@@ -88,6 +88,7 @@ type Source =
   | { readonly kind: "live"; readonly repo: RepoSlug; readonly profile: RepoProfile };
 
 interface Workspace {
+  readonly root?: string;
   readonly workflows: readonly WorkflowInput[];
   readonly repoFiles: ReadonlySet<string>;
 }
@@ -96,6 +97,7 @@ interface Report {
   readonly command: RunCommand;
   readonly source: Source;
   readonly analysis: AnalysisResult;
+  readonly skippedWorkflowCount: number;
   readonly written: ReadonlySet<WorkflowPath>;
 }
 
@@ -180,8 +182,18 @@ function attachNegativeRuns(argv: readonly string[]) {
   return args;
 }
 
+/**
+ * Accepts a slug (`owner/repo`, with or without a `.git` suffix) or a GitHub remote URL and
+ * returns the bare owner/repo slug.
+ */
+function normalizeRepoArg(target: string): RepoSlug | undefined {
+  const slug = target.replace(/\.git$/i, "");
+  if (isRepoSlug(slug)) return slug;
+  return parseGitHubRemoteUrl(target);
+}
+
 function parseRepo(target: string, help?: string) {
-  const repo = isRepoSlug(target) ? target : parseGitHubRemoteUrl(target);
+  const repo = normalizeRepoArg(target);
   if (repo === undefined) throw usageError(`'${target}' is not a GitHub owner/repo`, help);
   return repo;
 }
@@ -268,14 +280,23 @@ function parseBenchmarkArgs(argv: readonly string[]): CliCommand {
   return { kind: "benchmark", repos: [...repos.values()], runs: parseRuns(values.runs, help), format: parseFormat(values.format, help) };
 }
 
-/** Maps with at most `limit` calls in flight, preserving order. */
+/** Maps with at most `limit` calls in flight, preserving order. After a failure it starts no new calls. */
 async function mapBounded<T, R>(items: readonly T[], limit: number, map: (item: T) => Promise<R>) {
   const results: R[] = [];
   const queue = items.entries();
+  let failure: { readonly error: unknown } | undefined;
   const worker = async () => {
-    for (const [index, item] of queue) results[index] = await map(item);
+    for (const [index, item] of queue) {
+      if (failure) return;
+      try {
+        results[index] = await map(item);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure) throw failure.error;
   return results;
 }
 
@@ -320,20 +341,25 @@ function analyze(
   telemetry: EngineTelemetry,
   includeAdvisory: boolean,
   warn: (text: string) => void,
-): AnalysisResult {
+): { readonly analysis: AnalysisResult; readonly skippedWorkflowCount: number } {
+  let skippedWorkflowCount = 0;
   const analyses = workflows.flatMap(workflow => {
     try {
       return analyzeWorkflows([workflow], repoFiles, telemetry, { includeAdvisory }).workflows;
     } catch (error) {
+      skippedWorkflowCount++;
       warn(`skive: skipped ${workflow.path}: ${errorMessage(error)}\n`);
       return [];
     }
   });
   return {
-    workflows: analyses,
-    findings: analyses.flatMap(analysis => analysis.findings),
-    appliedFindings: analyses.flatMap(analysis => analysis.appliedFindings),
-    suggestedFindings: analyses.flatMap(analysis => analysis.suggestedFindings),
+    skippedWorkflowCount,
+    analysis: {
+      workflows: analyses,
+      findings: analyses.flatMap(analysis => analysis.findings),
+      appliedFindings: analyses.flatMap(analysis => analysis.appliedFindings),
+      suggestedFindings: analyses.flatMap(analysis => analysis.suggestedFindings),
+    },
   };
 }
 
@@ -365,16 +391,30 @@ function nextStepHint(command: RunCommand, workflows: readonly WorkflowAnalysis[
   const hasAdvisory = workflows.some(workflow => workflow.advisoryPreviewDiff);
   if (!hasSafe && !hasAdvisory) return undefined;
   const preview = command.diff ? "" : "Preview the edits with --diff. ";
-  if (command.kind === "remote") return `${preview}Run \`skive --apply\` in a clone of ${command.repo} to write them.`;
-  if (!hasSafe) return `${preview}Advisory edits are written only with --apply-unsafe.`;
+  if (!hasSafe) {
+    return command.kind === "remote"
+      ? `${preview}Run \`skive --apply-unsafe\` in a clone of ${command.repo} to write them.`
+      : `${preview}Advisory edits are written only with --apply-unsafe.`;
+  }
+  if (command.kind === "remote") {
+    return `${preview}Run \`skive --apply\` in a clone of ${command.repo} to write them`
+      + `${hasAdvisory ? ", or `skive --apply-unsafe` to include advisory edits." : "."}`;
+  }
   return `${preview}Write the safe edits with --apply${hasAdvisory ? ", or include advisory ones with --apply-unsafe" : ""}.`;
 }
 
 function buildSections(report: Report): Section[] {
-  const { command, analysis, written } = report;
+  const { command, analysis, skippedWorkflowCount, written } = report;
   const apply = applyMode(command);
   const sections: Section[] = [];
-  if (!analysis.workflows.length) sections.push({ kind: "note", text: "No workflow files found in .github/workflows." });
+  if (!analysis.workflows.length) {
+    sections.push({
+      kind: "note",
+      text: skippedWorkflowCount > 0
+        ? `${plural(skippedWorkflowCount, "workflow file")} failed to parse; see warnings on stderr.`
+        : "No workflow files found in .github/workflows.",
+    });
+  }
   if (command.diff) {
     const applicable = analysis.workflows.map(workflow => workflow.diff).join("");
     const preview = analysis.workflows.map(workflow => workflow.advisoryPreviewDiff).join("");
@@ -525,9 +565,9 @@ async function execute(command: RunCommand, context: Context) {
     : await loadLive(command, context);
   const telemetry: EngineTelemetry = source.kind === "live" ? { kind: "live", repoProfile: source.profile } : source;
   const apply = applyMode(command);
-  const analysis = analyze(workspace, telemetry, apply === "unsafe", stderr);
-  const written = apply === "none" ? new Set<WorkflowPath>() : writeChanges(cwd, analysis.workflows);
-  return render({ command, source, analysis, written });
+  const { analysis, skippedWorkflowCount } = analyze(workspace, telemetry, apply === "unsafe", stderr);
+  const written = apply === "none" ? new Set<WorkflowPath>() : writeChanges(workspace.root ?? cwd, analysis.workflows);
+  return render({ command, source, analysis, skippedWorkflowCount, written });
 }
 
 /** Prints the report even when every repository failed, so JSON output stays parseable; exits 1 only then. */
@@ -582,7 +622,7 @@ function isEntrypoint() {
   const script = process.argv[1];
   if (script === undefined) return false;
   try {
-    return realpathSync(script) === fileURLToPath(import.meta.url);
+    return realpathSync(script) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }
