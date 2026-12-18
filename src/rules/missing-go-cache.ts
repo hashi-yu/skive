@@ -6,8 +6,16 @@ import {
 const id = parseRuleId("missing-go-cache");
 const GO = /\bgo (?:build|test|vet|run|install|generate|mod|list)\b/;
 
+/** Major version of a tag ref such as `@v4` or `@v4.1.0`; undefined for a SHA or branch ref. */
+function majorVersion(uses: string | undefined) {
+  const major = uses?.match(/@v(\d+)(?:\.\d+)*$/i)?.[1];
+  return major === undefined ? undefined : Number(major);
+}
+
 function evaluateStep({ workflow, repoFiles, telemetry }: RuleContext, job: ParsedJob, step: ParsedStep): Finding[] {
   if (actionRepo(step.uses) !== "actions/setup-go" || step.with?.["cache"] !== undefined) return [];
+  // setup-go@v4 and later cache by default.
+  if ((majorVersion(step.uses) ?? 0) >= 4) return [];
   const dir = cacheDependencyDir(job, step);
   // setup-go@v3 fails the step when its cache key file is missing, so require both module files.
   if (dir === undefined || !hasFileInDir(repoFiles, dir, "go.mod") || !hasFileInDir(repoFiles, dir, "go.sum")) return [];

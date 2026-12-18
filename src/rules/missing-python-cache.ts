@@ -12,6 +12,12 @@ const POETRY_SETUP = /\binstall\b.*\bpoetry\b|install\.python-poetry\.org/;
 const POETRY_ACTIONS = new Set(["snok/install-poetry", "abatilo/actions-poetry"]);
 const UV = /\buv (?:sync|run|pip|tool|lock|add|build|venv|export)\b|\buvx\b/;
 
+/** Major version of a tag ref such as `@v6` or `@v6.1.0`; undefined for a SHA or branch ref. */
+function majorVersion(uses: string | undefined) {
+  const major = uses?.match(/@v(\d+)(?:\.\d+)*$/i)?.[1];
+  return major === undefined ? undefined : Number(major);
+}
+
 // Without `cache-dependency-path`, a pip cache hashes `**/requirements.txt` or `**/pyproject.toml`
 // and fails the step when neither exists.
 function pipCacheResolves(step: ParsedStep, repoFiles: ReadonlySet<string>) {
@@ -48,7 +54,9 @@ function cacheInput(job: ParsedJob, step: ParsedStep, repoFiles: ReadonlySet<str
       return manager === undefined ? undefined : { key: "cache", value: manager };
     }
     case "astral-sh/setup-uv":
-      return step.with?.["enable-cache"] === undefined && setupUvCache(job, step, repoFiles)
+      // setup-uv@v6 and later cache by default on GitHub-hosted runners.
+      return step.with?.["enable-cache"] === undefined && (majorVersion(step.uses) ?? 0) < 6
+        && setupUvCache(job, step, repoFiles)
         ? { key: "enable-cache", value: true } : undefined;
     default:
       return undefined;

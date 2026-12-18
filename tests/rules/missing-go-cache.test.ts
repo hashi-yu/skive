@@ -68,8 +68,19 @@ describe("missing-go-cache", () => {
   });
 
   it("adds a with block to a bare setup-go step", () => {
-    const { result } = run(workflow("      - uses: actions/setup-go@v5\n"));
-    expect(result.raw).toContain("      - uses: actions/setup-go@v5\n        with:\n          cache: true\n      - run: go test");
+    const { result } = run(workflow("      - uses: actions/setup-go@v3\n"));
+    expect(result.raw).toContain("      - uses: actions/setup-go@v3\n        with:\n          cache: true\n      - run: go test");
+  });
+
+  it.each(["v1", "v2", "v3", "v3.5.0", "V3", "0aaccfd150d50ccaeb58ebd88d36e91967a5f35b", "main", "v4-beta"])(
+    "detects setup-go@%s, which does not cache by default",
+    ref => {
+      expect(run(workflow(`      - uses: actions/setup-go@${ref}\n`)).findings).toHaveLength(1);
+    },
+  );
+
+  it.each(["v4", "v4.1.0", "v5", "V5", "v10"])("skips setup-go@%s, which caches by default", ref => {
+    expect(run(workflow(`      - uses: actions/setup-go@${ref}\n`)).findings).toEqual([]);
   });
 
   it("points cache-dependency-path at go.sum under the working directory", () => {

@@ -53,6 +53,7 @@ interface RunSummary {
   readonly event: string;
   readonly headBranch: string;
   readonly prNumber: number | undefined;
+  readonly conclusion: string | undefined;
   readonly createdAtMs: number;
   readonly runStartedAtMs: number;
   readonly updatedAtMs: number;
@@ -126,7 +127,23 @@ function parseJob(job: JsonObject): JobRun[] {
   }];
 }
 
-function parseRunSummary(run: JsonObject): RunSummary[] {
+/**
+ * Fork PR runs usually list no pull request, so they are grouped by branch; qualify a fork's
+ * branch as `owner:branch`, as GitHub does, so two forks' same-named branches stay apart.
+ */
+function headBranchOf(run: JsonObject, repo: RepoSlug) {
+  const branch = stringAt(run, "head_branch") ?? "";
+  const head = run["head_repository"];
+  if (!branch || !isObject(head)) return branch;
+  const fullName = stringAt(head, "full_name");
+  if (!fullName || fullName.toLowerCase() === repo.toLowerCase()) return branch;
+  const owner = head["owner"];
+  const forkOwner = (isObject(owner) ? stringAt(owner, "login") : undefined) || fullName.split("/")[0];
+  if (!forkOwner || branch.startsWith(forkOwner + ":")) return branch;
+  return `${forkOwner}:${branch}`;
+}
+
+function parseRunSummary(run: JsonObject, repo: RepoSlug): RunSummary[] {
   const id = integerAt(run, "id");
   const workflowId = integerAt(run, "workflow_id");
   const path = run["path"];
@@ -141,8 +158,9 @@ function parseRunSummary(run: JsonObject): RunSummary[] {
     workflowId,
     path,
     event,
-    headBranch: stringAt(run, "head_branch") ?? "",
+    headBranch: headBranchOf(run, repo),
     prNumber: pullRequest === undefined ? undefined : integerAt(pullRequest, "number"),
+    conclusion: stringAt(run, "conclusion"),
     createdAtMs,
     runStartedAtMs: timestampAt(run, "run_started_at") ?? createdAtMs,
     updatedAtMs,
@@ -158,6 +176,7 @@ function toWorkflowRun(summary: RunSummary, jobs: readonly JobRun[]): WorkflowRu
     event: summary.event,
     headBranch: summary.headBranch,
     ...(summary.prNumber === undefined ? {} : { prNumber: summary.prNumber }),
+    ...(summary.conclusion === undefined ? {} : { conclusion: summary.conclusion }),
     createdAtMs: summary.createdAtMs,
     startedAtMs: jobs.length ? Math.min(...jobs.map(job => job.startedAtMs)) : summary.runStartedAtMs,
     completedAtMs: jobs.length ? Math.max(...jobs.map(job => job.completedAtMs)) : summary.updatedAtMs,
@@ -361,7 +380,7 @@ export function createGitHubClient(options: {
         listed.push(...batch);
         if (batch.length < perPage) break;
       }
-      const summaries = listed.slice(0, runs).flatMap(parseRunSummary);
+      const summaries = listed.slice(0, runs).flatMap(run => parseRunSummary(run, repo));
       return mapBounded(summaries, maxConcurrency, async summary => {
         const jobs = await getList(`/repos/${repo}/actions/runs/${summary.id}/jobs?per_page=100`, "jobs");
         return toWorkflowRun(summary, jobs.flatMap(parseJob));

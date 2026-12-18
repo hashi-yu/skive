@@ -45,6 +45,7 @@ function run(options: {
   readonly event?: string;
   readonly pr?: number;
   readonly branch?: string;
+  readonly conclusion?: string;
   readonly workflowId?: number;
   readonly path?: WorkflowPath;
   readonly jobs?: readonly JobRun[];
@@ -57,6 +58,7 @@ function run(options: {
     event: options.event ?? "pull_request",
     headBranch: options.branch ?? "feature",
     ...(options.pr === undefined ? {} : { prNumber: options.pr }),
+    ...(options.conclusion === undefined ? {} : { conclusion: options.conclusion }),
     createdAtMs: at(options.created),
     startedAtMs: at(started),
     completedAtMs: at(options.completed),
@@ -188,6 +190,27 @@ describe("superseded PR waste", () => {
       run({ created: 5, completed: 15, branch: "fix-b" }),
     ]);
     expect(otherBranches.supersededWaste).toEqual({ minutes: 0, usd: 0 });
+  });
+
+  it("does not count a run that was already cancelled as waste", () => {
+    // cancel-in-progress stopped the first run at 7, two minutes after the next commit at 5.
+    const workflow = only([
+      run({ created: 0, completed: 7, pr: 1, conclusion: "cancelled", jobs: [job({ start: 1, end: 7 })] }),
+      run({ created: 5, completed: 16, pr: 1, conclusion: "success", jobs: [job({ start: 6, end: 16 })] }),
+    ]);
+    expect(workflow.supersededWaste).toEqual({ minutes: 0, usd: 0 });
+  });
+
+  it("lets a cancelled run supersede earlier runs without counting its own tail", () => {
+    // A is overtaken by cancelled B at 5 and wastes 5..20 (15 min); measured from C at 8 it would be 12.
+    // B ran past C's creation (8..12) but was cancelled, so it adds nothing.
+    const workflow = only([
+      run({ created: 0, completed: 20, pr: 7, conclusion: "success", jobs: [job({ start: 1, end: 20 })] }),
+      run({ created: 5, completed: 12, pr: 7, conclusion: "cancelled", jobs: [job({ start: 6, end: 12 })] }),
+      run({ created: 8, completed: 30, pr: 7, conclusion: "success", jobs: [job({ start: 9, end: 30 })] }),
+    ]);
+    expect(workflow.supersededWaste.minutes).toBeCloseTo(15, 10);
+    expect(workflow.supersededWaste.usd).toBeCloseTo(0.12, 10);
   });
 
   it("does not treat runs created at the same instant as superseding each other", () => {

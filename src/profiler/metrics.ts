@@ -83,6 +83,8 @@ function postSupersedeMs(jobs: readonly JobRun[], supersededAtMs: number): [Runn
 /**
  * Time that `cancel-in-progress` would have saved: for each PR run, the part of each job that
  * kept running after the earliest newer run for the same PR (or head branch) was created.
+ * A run that was cancelled already stopped early (e.g. by an existing `cancel-in-progress`), so its
+ * tail is cancellation latency, not waste; it still supersedes the runs before it.
  * `ordered` must be sorted by creation time.
  */
 function supersededWaste(ordered: readonly WorkflowRun[], pricing: RunnerPricing): Savings {
@@ -93,7 +95,8 @@ function supersededWaste(ordered: readonly WorkflowRun[], pricing: RunnerPricing
   let usd = 0;
   for (const group of groups.values()) {
     for (const run of group) {
-      const next = group.find(later => later.createdAtMs > run.createdAtMs);
+      if (run.conclusion === "cancelled") continue;
+      const next =group.find(later => later.createdAtMs > run.createdAtMs);
       if (!next || next.createdAtMs >= run.completedAtMs) continue;
       for (const [os, ms] of postSupersedeMs(run.jobs, next.createdAtMs)) {
         minutes += ms / MINUTE_MS;

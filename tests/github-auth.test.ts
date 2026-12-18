@@ -209,7 +209,7 @@ describe("createGitHubClient", () => {
         ({ id, name, runnerOs, startedAtMs: utc(start), completedAtMs: utc(end), steps: [] });
       const expected: WorkflowRun[] = [
         {
-          id: 101, workflowId: 11, path: ci, event: "pull_request", headBranch: "feat", prNumber: 42,
+          id: 101, workflowId: 11, path: ci, event: "pull_request", headBranch: "feat", prNumber: 42, conclusion: "success",
           createdAtMs: utc("07:00:00"), startedAtMs: utc("07:01:00"), completedAtMs: utc("07:09:00"),
           jobs: [
             {
@@ -225,7 +225,7 @@ describe("createGitHubClient", () => {
           ],
         },
         {
-          id: 103, workflowId: 11, path: ci, event: "push", headBranch: "main",
+          id: 103, workflowId: 11, path: ci, event: "push", headBranch: "main", conclusion: "success",
           createdAtMs: utc("07:00:00"), startedAtMs: utc("07:00:00"), completedAtMs: utc("07:10:00"),
           jobs: [],
         },
@@ -238,6 +238,37 @@ describe("createGitHubClient", () => {
         "/repos/octo-org/octo-repo/actions/runs/103/jobs?per_page=100",
       ]);
       expect(client.requestCount).toBe(3);
+    });
+
+    it("qualifies fork branches with the fork owner and keeps the conclusion", async () => {
+      const fork = (owner: string, name = "octo-repo") =>
+        ({ full_name: `${owner}/${name}`, owner: { login: owner } });
+      const github = fakeGitHub(url => url.pathname.endsWith("/jobs") ? json({ jobs: [] }) : json({
+        workflow_runs: [
+          apiRun({ id: 1, pull_requests: [], head_branch: "main", head_repository: fork("alice") }),
+          apiRun({ id: 2, pull_requests: [], head_branch: "main", head_repository: fork("bob") }),
+          apiRun({ id: 3, pull_requests: [], head_branch: "main", head_repository: { full_name: "carol/octo-fork" } }),
+          apiRun({ id: 4, head_branch: "feat", head_repository: fork("octo-org") }),
+          apiRun({ id: 5, head_branch: "feat", head_repository: fork("Octo-Org", "Octo-Repo") }),
+          apiRun({ id: 6, head_branch: "feat", head_repository: null }),
+          apiRun({ id: 7, head_branch: "", head_repository: fork("alice") }),
+          apiRun({ id: 8, conclusion: "cancelled", head_repository: fork("alice") }),
+          apiRun({ id: 9, conclusion: null }),
+        ],
+      }));
+      const runs = await createGitHubClient({ auth: anonymous, fetch: github.fetch }).fetchWorkflowRuns(repo, { runs: 9 });
+      expect(runs.map(run => [run.id, run.headBranch, run.conclusion])).toEqual([
+        [1, "alice:main", "success"],
+        [2, "bob:main", "success"],
+        [3, "carol:main", "success"],
+        [4, "feat", "success"],
+        [5, "feat", "success"],
+        [6, "feat", "success"],
+        [7, "", "success"],
+        [8, "alice:feat", "cancelled"],
+        [9, "feat", undefined],
+      ]);
+      expect("conclusion" in (runs[8] ?? {})).toBe(false);
     });
 
     it("pages through runs, keeps the newest `runs`, and filters by branch", async () => {

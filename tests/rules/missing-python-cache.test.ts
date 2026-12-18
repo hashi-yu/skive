@@ -146,6 +146,24 @@ describe("missing-python-cache", () => {
     expect(run(workflow(setup), ["uv.lock"]).findings).toEqual([]);
   });
 
+  it.each(["v1", "v5", "v5.4.0", "0c5e2b8115b80b4c7c5ddf6ffdd634974642d182", "main"])(
+    "detects setup-uv@%s, which does not cache by default",
+    ref => {
+      const raw = workflow(`      - uses: astral-sh/setup-uv@${ref}\n`, "      - run: uv sync\n");
+      expect(run(raw, ["uv.lock"]).findings).toHaveLength(1);
+    },
+  );
+
+  it.each(["v6", "v6.1.0", "v7", "V6"])("skips setup-uv@%s, which caches by default", ref => {
+    const raw = workflow(`      - uses: astral-sh/setup-uv@${ref}\n`, "      - run: uv sync\n");
+    expect(run(raw, ["uv.lock"]).findings).toEqual([]);
+  });
+
+  it("does not gate setup-python on the setup-uv version cutoff", () => {
+    const raw = workflow("      - uses: actions/setup-python@v6\n");
+    expect(run(raw, ["requirements.txt"]).findings[0]?.ops[0]).toMatchObject({ key: "cache", value: "pip" });
+  });
+
   it("honors the setup-uv working-directory input", () => {
     const raw = workflow("      - uses: astral-sh/setup-uv@v5\n        with:\n          working-directory: ./svc\n",
       "      - run: uvx ruff check\n");

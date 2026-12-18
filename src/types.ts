@@ -178,6 +178,7 @@ export interface WorkflowRun {
   readonly event: string;
   readonly headBranch: string;
   readonly prNumber?: number;
+  readonly conclusion?: string;
   readonly createdAtMs: number;
   readonly startedAtMs: number;
   readonly completedAtMs: number;
