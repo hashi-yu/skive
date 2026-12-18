@@ -126,7 +126,7 @@ function main(args: string[]): number {
     return 1;
   }
   for (const file of files) writeFileSync(new URL(file.path, root), file.source, { flag: "wx" });
-  const list = tier === "safe" ? "SAFE_RULES" : "ALL_RULES";
+  const list = tier === "safe" ? "SAFE_RULES" : "ADVISORY_RULES";
   console.log(`Created ${files.map(file => file.path).join(" and ")}.
 
 Register the rule in src/rules/index.ts:
