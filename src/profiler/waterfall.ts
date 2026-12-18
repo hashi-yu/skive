@@ -89,7 +89,7 @@ function savingsText(savings: SavingsEstimate) {
     case "risk-guard":
       return "risk guard: " + savings.reason;
     case "offline-unmeasured":
-      return "unmeasured (offline)";
+      return "unmeasured";
     default: {
       const _exhaustive: never = savings;
       return _exhaustive;
