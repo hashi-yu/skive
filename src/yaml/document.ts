@@ -192,7 +192,9 @@ function pairFor(map: YAMLMap, name: string) {
 function sourceEditor(raw: string, root: unknown) {
   const edits: TextEdit[] = [];
   const additions: { at: number; indent: number; text: string }[] = [];
-  const lineStart = (at: number) => raw.lastIndexOf("\n", at - 1) + 1;
+  // CST offsets include the BOM, but it occupies no indentation column.
+  const firstColumn = raw.startsWith("\uFEFF") ? 1 : 0;
+  const lineStart = (at: number) => Math.max(firstColumn, raw.lastIndexOf("\n", at - 1) + 1);
   const column = (at: number) => at - lineStart(at);
   const eol = (at: number) => {
     const end = raw.indexOf("\n", at);

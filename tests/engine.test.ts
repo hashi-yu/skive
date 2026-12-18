@@ -303,6 +303,17 @@ jobs:
       reason: "alias-or-merge-key",
     }]);
     expect(unsafe?.patchedRaw).toBe(aliasedCheckout.raw);
+    const [preview] = analyzeWorkflows([aliasedCheckout], repoFiles, offline).workflows;
+    expect(preview?.skippedOps).toEqual(unsafe?.skippedOps);
+    expect(preview?.appliedOps).toEqual([]);
+    expect(preview?.appliedFindings).toEqual([]);
+    expect(preview?.patchedRaw).toBe(aliasedCheckout.raw);
+    expect(preview?.diff).toBe("");
+
+    const both = { ...aliasedCheckout, raw: aliasedCheckout.raw.replace("  e2e:", "  e2e: &job")
+      .replace("    timeout-minutes: 15\n", "") };
+    const [mixed] = analyzeWorkflows([both], repoFiles, offline).workflows;
+    expect(mixed?.skippedOps.map(({ op }) => op.kind)).toEqual(["set-job-field", "delete-step-with-entry"]);
   });
 
   it("surfaces ops skipped on conflicting findings", () => {
@@ -325,7 +336,7 @@ jobs:
     expect(workflow?.patchedRaw).toBe(rust.raw);
   });
 
-  it("binds each workflow to its own live profile", () => {
+  it("binds each workflow to the highest workflow ID for its path", () => {
     const profile: WorkflowProfile = {
       workflowId: 7, path: ci.path, runCount: 30, observedSpanDays: 7, queueMs: 0, executionMs: 20 * 60_000,
       steps: [], supersededWaste: { minutes: 12, usd: 0.096 },
@@ -334,7 +345,10 @@ jobs:
       kind: "live",
       repoProfile: {
         repo: parseRepoSlug("acme/app"), pricing: DEFAULT_RUNNER_PRICING,
-        workflows: [{ ...profile, workflowId: 8, path: parseWorkflowPath(".github/workflows/other.yml") }, profile],
+        workflows: [
+          { ...profile, workflowId: 8, path: parseWorkflowPath(".github/workflows/other.yml") },
+          { ...profile, workflowId: 4, executionMs: 0 }, profile, { ...profile, workflowId: 6, executionMs: 0 },
+        ],
       },
     };
     const result = analyzeWorkflows([ci, python], repoFiles, telemetry);

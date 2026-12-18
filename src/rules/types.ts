@@ -48,8 +48,81 @@ export function runnerOs(job: ParsedJob): RunnerOs {
   return /macos|osx/i.test(labels) ? "macos" : "linux";
 }
 
+// Keep quoted and escaped words opaque, so their contents cannot introduce commands.
+// Unknown heredoc delimiters make the rest of the script unsafe to interpret.
+export function shellCommands(run: string): string[] {
+  const commands: string[] = [];
+  const documents: { end: string; tabs: boolean }[] = [];
+  const substitutions: { close: string; outer: string }[] = [];
+  let quote = "";
+  let command = "";
+  function flush() {
+    const executable = command.trim().replace(/^(?:(?:[a-zA-Z_]\w*=\S*|sudo|env|time|exec)\s+)+/, "");
+    if (executable) commands.push(executable);
+    command = "";
+  }
+  for (const line of run.split(/\r?\n/)) {
+    const doc = documents[0];
+    if (doc) {
+      if ((doc.tabs ? line.replace(/^\t+/, "") : line) === doc.end) documents.shift();
+      continue;
+    }
+    let continued = false;
+    for (let i = 0; i < line.length; i++) {
+      const char = line.charAt(i);
+      if (char === "\\" && quote !== "'") {
+        // Never synthesize a literal command match across a line continuation.
+        if (++i === line.length) continued = true;
+        if (!quote) command += "_";
+        continue;
+      }
+      if (quote) {
+        if (char === quote) quote = "";
+        continue;
+      }
+      if (char === "'" || char === '"') {
+        quote = char;
+        command += "_";
+      } else if (char === "#" && (!command || /\s$/.test(command))) {
+        break;
+      } else if (line.startsWith("<<", i)) {
+        const match = /^<<(-?)\s*(['"]?)([\w.-]+)\2(?=\s|[;&|<>]|$)/.exec(line.slice(i));
+        if (!match) return commands;
+        documents.push({ end: match[3]!, tabs: !!match[1] });
+        command += "<_";
+        i += match[0].length - 1;
+      } else if (char === substitutions.at(-1)?.close) {
+        flush();
+        command = substitutions.pop()!.outer + "_";
+      } else if (char === "`" || line.startsWith("$(", i)) {
+        substitutions.push({ close: char === "$" ? ")" : char, outer: command });
+        command = "";
+        if (char === "$") i++;
+      } else if (";&|".includes(char)) {
+        flush();
+      } else {
+        command += char;
+      }
+    }
+    if (!quote && !continued) flush();
+  }
+  return commands;
+}
+
 export function invokes(step: ParsedStep, pattern: RegExp): boolean {
-  return step.run !== undefined && step.run.split(/\r?\n/).some(line => !/^\s*#/.test(line) && pattern.test(line));
+  if (!step.run) return false;
+  return shellCommands(step.run).some(command => {
+    const match = pattern.exec(command);
+    if (!match) return false;
+    if (match.index === 0) return true;
+    // Some rule patterns describe subcommands (python -m pip, pipx install poetry,
+    // npx semantic-release) or the official Poetry installer URL.
+    const prefix = command.slice(0, match.index);
+    return (/^python[0-9.]* -m $/.test(prefix) && match[0].startsWith("pip"))
+      || (/^(?:pipx?|pip3) $/.test(prefix) && match[0].startsWith("install"))
+      || /^(?:npx |pnpm |yarn |npm exec )$/.test(prefix)
+      || (/^(?:curl|wget)\s/.test(prefix) && match[0] === "install.python-poetry.org");
+  });
 }
 
 // GitHub reports an unnamed step as "Run <first line of run>" or "Run <uses>".
@@ -82,10 +155,13 @@ export function estimateStepCacheSavings(
   if (!steps.length) return { kind: "offline-unmeasured" };
   const p50Ms = steps.reduce((total, step) => total + step.p50Ms, 0);
   const monthlyRuns = profile.runCount * (30 / Math.max(7, profile.observedSpanDays));
-  const minutes = (p50Ms / 60_000) * reductionFactor * monthlyRuns;
+  const minutesPerMs = reductionFactor * monthlyRuns / 60_000;
+  const minutes = p50Ms * minutesPerMs;
+  const usd = steps.reduce((total, step) =>
+    total + step.p50Ms * minutesPerMs * telemetry.repoProfile.pricing[step.runnerOs ?? os].usdPerMinute, 0);
   return {
     kind: "estimated",
-    monthly: { minutes, usd: minutes * telemetry.repoProfile.pricing[os].usdPerMinute },
+    monthly: { minutes, usd },
     basis: `${basisLabel}; measured p50 ${(p50Ms / 1000).toFixed(1)}s across ${steps.length} step(s) over ${profile.runCount} runs`,
   };
 }

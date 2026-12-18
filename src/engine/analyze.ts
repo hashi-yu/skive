@@ -1,6 +1,6 @@
 import { ALL_RULES } from "../rules/index.js";
 import type {
-  Finding, RepoProfile, Rule, SkippedPatchOp, TelemetryContext, WorkflowPath, YamlPatchOp,
+  Finding, RepoProfile, Rule, SkippedPatchOp, TelemetryContext, WorkflowPath, WorkflowProfile, YamlPatchOp,
 } from "../types.js";
 import { applyPatchOps, createUnifiedDiff, parseWorkflow } from "../yaml/document.js";
 
@@ -40,7 +40,12 @@ export interface AnalysisResult {
 
 function bindTelemetry(telemetry: EngineTelemetry, path: WorkflowPath): TelemetryContext {
   if (telemetry.kind === "offline") return telemetry;
-  const workflowProfile = telemetry.repoProfile.workflows.find(profile => profile.path === path);
+  let workflowProfile: WorkflowProfile | undefined;
+  for (const profile of telemetry.repoProfile.workflows) {
+    if (profile.path === path && (!workflowProfile || profile.workflowId > workflowProfile.workflowId)) {
+      workflowProfile = profile;
+    }
+  }
   return { kind: "live", repoProfile: telemetry.repoProfile, ...(workflowProfile ? { workflowProfile } : {}) };
 }
 
@@ -58,14 +63,23 @@ function analyzeWorkflow(
   const patch = applyPatchOps(raw, appliedFindings.flatMap(finding => finding.ops));
   // Step anchors index the original workflow, so the preview applies every op to `raw` and is
   // compared against the safe result rather than stacking advisory ops onto `patchedRaw`.
-  const preview = suggestedFindings.length ? applyPatchOps(raw, findings.flatMap(finding => finding.ops)).raw : patch.raw;
+  const preview = suggestedFindings.length ? applyPatchOps(raw, findings.flatMap(finding => finding.ops)) : patch;
+  const advisoryOps = new Set(suggestedFindings.flatMap(finding => finding.ops));
+  const skippedOps = [...patch.skippedOps];
+  const seen = new Set(skippedOps.map(({ op }) => op));
+  for (const skipped of preview.skippedOps) {
+    if (advisoryOps.has(skipped.op) && !seen.has(skipped.op)) {
+      skippedOps.push(skipped);
+      seen.add(skipped.op);
+    }
+  }
   return {
     path, raw, patchedRaw: patch.raw,
     diff: createUnifiedDiff(path, raw, patch.raw),
-    advisoryPreviewDiff: createUnifiedDiff(path, patch.raw, preview),
+    advisoryPreviewDiff: createUnifiedDiff(path, patch.raw, preview.raw),
     findings, appliedFindings, suggestedFindings,
     appliedOps: patch.appliedOps,
-    skippedOps: patch.skippedOps,
+    skippedOps,
   };
 }
 

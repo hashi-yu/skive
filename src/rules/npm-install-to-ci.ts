@@ -1,21 +1,18 @@
 import {
-  actionRepo, estimateStepCacheSavings, hasFileInDir, parseRuleId, runnerOs, stepNamePattern,
+  actionRepo, estimateStepCacheSavings, hasFileInDir, parseRuleId, runnerOs, shellCommands, stepNamePattern,
   type Finding, type ParsedJob, type ParsedStep, type Rule,
 } from "./types.js";
 
 const id = parseRuleId("npm-install-to-ci");
 const FIND = "npm install";
-const BARE = /(?<![\w./@-])npm install(?=[ \t]*(?:$|&&|\|\||;|\||#))/gm;
 const CHANGES_DIR = /(?:^|[\s;&|(])(?:cd|pushd)\s/m;
 
 // `replace-step-run` rewrites every occurrence, so each one must be a bare install
 // in the directory whose lockfile was checked.
 function onlyBareInstalls(run: string) {
   if (!run.includes(FIND) || CHANGES_DIR.test(run)) return false;
-  return run.split(/\r?\n/).every(line => {
-    const count = line.split(FIND).length - 1;
-    return count === 0 || (!/^\s*#/.test(line) && line.match(BARE)?.length === count);
-  });
+  const occurrences = run.split(FIND).length - 1;
+  return shellCommands(run).filter(command => command === FIND).length === occurrences;
 }
 
 function cachesNodeModules(job: ParsedJob) {

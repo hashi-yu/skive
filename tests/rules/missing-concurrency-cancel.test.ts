@@ -140,3 +140,11 @@ describe("rule registry", () => {
     expect(getRuleById(parseRuleId("not-a-rule"))).toBeUndefined();
   });
 });
+
+it("does not claim a measured zero without PR samples", () => {
+  const telemetry = {
+    kind: "live", repoProfile,
+    workflowProfile: { ...profile, prRunCount: 0, supersededWaste: { minutes: 0, usd: 0 } },
+  } satisfies TelemetryContext;
+  expect(run(workflow(" pull_request"), telemetry).findings[0]?.savings).toEqual({ kind: "offline-unmeasured" });
+});

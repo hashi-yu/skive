@@ -178,3 +178,19 @@ describe("repository file helpers", () => {
     expect(hasMatchingFileInDir(files, undefined, /^requirements.*\.txt$/)).toBe(false);
   });
 });
+
+it.each([
+  "cat <<'END'\nnpm install\nEND",
+  "cat <<-\"END\"\n\tnpm install\n\tEND",
+  "echo ok # npm install",
+  "echo npm install",
+  "echo 'text; npm install && more'",
+  'echo "text; npm install && more"',
+  "npm install # npm install",
+  "npm ins\\\ntall\necho npm install",
+  "npm install\ncat <<END\nnpm install\nEND",
+  "echo 'text\nnpm install\nmore'",
+])("leaves non-command install text unchanged in %j", script => {
+  const source = workflow("      - run: " + JSON.stringify(script) + "\n");
+  expect(run(source).findings).toEqual([]);
+});

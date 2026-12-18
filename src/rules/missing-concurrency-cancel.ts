@@ -20,7 +20,7 @@ const PULL_REQUEST_SCOPED = {
 };
 
 function savings(telemetry: TelemetryContext): SavingsEstimate {
-  if (telemetry.kind === "offline" || !telemetry.workflowProfile) return { kind: "offline-unmeasured" };
+  if (telemetry.kind === "offline" || !telemetry.workflowProfile || telemetry.workflowProfile.prRunCount === 0) return { kind: "offline-unmeasured" };
   const { supersededWaste, monthlySupersededWaste } = telemetry.workflowProfile;
   return {
     kind: "measured",
