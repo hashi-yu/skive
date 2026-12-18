@@ -16,6 +16,7 @@ const FETCH_CONCURRENCY = 5;
 const FORMATS = ["text", "md", "json"] as const;
 
 const USAGE = `Usage: skive [owner/repo] [options]
+       skive benchmark <owner/repo>... [options]
 
 Profile recent GitHub Actions runs and generate format-preserving YAML speedups.
 Without owner/repo, skive profiles this repository's origin remote and analyzes
@@ -35,6 +36,25 @@ Examples:
   skive --offline --diff
   skive vitest-dev/vitest --runs 30 --format md
   skive --apply
+  skive benchmark vitest-dev/vitest vuejs/core --runs 20 --format md
+
+Run \`skive benchmark --help\` for benchmark options.
+`;
+
+const BENCHMARK_USAGE = `Usage: skive benchmark <owner/repo>... [options]
+
+Profile recent GitHub Actions runs in several repositories and compare their
+findings and estimated monthly savings in one table.
+
+Options:
+  --repos <list>     Comma-separated owner/repo list; repeatable
+  --runs <N>         Completed runs to profile per repository (default: ${DEFAULT_RUNS})
+  --format <format>  Output format: text (default), md, or json
+  -h, --help         Show this help
+
+Examples:
+  skive benchmark vitest-dev/vitest vuejs/core --runs 20 --format md
+  skive benchmark --repos vitest-dev/vitest,vuejs/core --format json
 `;
 
 type OutputFormat = (typeof FORMATS)[number];
@@ -50,7 +70,18 @@ type RunCommand =
   | (OutputOptions & { readonly kind: "local"; readonly apply: ApplyMode; readonly runs: number })
   | (OutputOptions & { readonly kind: "remote"; readonly repo: RepoSlug; readonly runs: number });
 
-type CliCommand = { readonly kind: "help" } | { readonly kind: "version" } | RunCommand;
+interface BenchmarkCommand {
+  readonly kind: "benchmark";
+  readonly repos: readonly RepoSlug[];
+  readonly runs: number;
+  readonly format: OutputFormat;
+}
+
+type CliCommand =
+  | { readonly kind: "help"; readonly usage: string }
+  | { readonly kind: "version" }
+  | RunCommand
+  | BenchmarkCommand;
 
 type Source =
   | { readonly kind: "offline" }
@@ -83,20 +114,30 @@ export interface CliIo {
   readonly stdout?: (text: string) => void;
   readonly stderr?: (text: string) => void;
   readonly env?: NodeJS.ProcessEnv;
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+interface Context {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly fetch: typeof globalThis.fetch | undefined;
+  readonly stdout: (text: string) => void;
+  readonly stderr: (text: string) => void;
 }
 
 class CliError extends Error {
-  readonly isUsage: boolean;
+  /** The help command to suggest, for errors in the arguments. */
+  readonly help?: string;
 
-  constructor(message: string, options: { readonly usage?: boolean } = {}) {
+  constructor(message: string, options: { readonly help?: string } = {}) {
     super(message);
     this.name = "CliError";
-    this.isUsage = options.usage ?? false;
+    if (options.help !== undefined) this.help = options.help;
   }
 }
 
-function usageError(message: string) {
-  return new CliError(message, { usage: true });
+function usageError(message: string, help = "skive --help") {
+  return new CliError(message, { help });
 }
 
 function errorMessage(error: unknown) {
@@ -112,10 +153,10 @@ function parseArgsMessage(error: unknown) {
   return message;
 }
 
-function parseRuns(value: string | undefined) {
+function parseRuns(value: string | undefined, help?: string) {
   if (value === undefined) return DEFAULT_RUNS;
   const runs = /^\d+$/.test(value) ? Number(value) : Number.NaN;
-  if (!Number.isSafeInteger(runs) || runs < 1) throw usageError(`--runs must be a positive integer, got '${value}'`);
+  if (!Number.isSafeInteger(runs) || runs < 1) throw usageError(`--runs must be a positive integer, got '${value}'`, help);
   return runs;
 }
 
@@ -123,9 +164,9 @@ function isOutputFormat(value: string): value is OutputFormat {
   return FORMATS.some(format => format === value);
 }
 
-function parseFormat(value: string | undefined): OutputFormat {
+function parseFormat(value: string | undefined, help?: string): OutputFormat {
   if (value === undefined) return "text";
-  if (!isOutputFormat(value)) throw usageError(`--format must be text, md, or json, got '${value}'`);
+  if (!isOutputFormat(value)) throw usageError(`--format must be text, md, or json, got '${value}'`, help);
   return value;
 }
 
@@ -137,6 +178,12 @@ function attachNegativeRuns(argv: readonly string[]) {
     else args.push(arg);
   }
   return args;
+}
+
+function parseRepo(target: string, help?: string) {
+  const repo = isRepoSlug(target) ? target : parseGitHubRemoteUrl(target);
+  if (repo === undefined) throw usageError(`'${target}' is not a GitHub owner/repo`, help);
+  return repo;
 }
 
 function parseCliArgs(argv: readonly string[]): CliCommand {
@@ -161,7 +208,7 @@ function parseCliArgs(argv: readonly string[]): CliCommand {
     throw usageError(parseArgsMessage(error));
   }
   const { values, positionals } = parsed;
-  if (values.help) return { kind: "help" };
+  if (values.help) return { kind: "help", usage: USAGE };
   if (values.version) return { kind: "version" };
   if (positionals.length > 1) throw usageError(`unexpected argument '${positionals[1]}'; pass at most one owner/repo`);
   const runs = parseRuns(values.runs);
@@ -171,8 +218,7 @@ function parseCliArgs(argv: readonly string[]): CliCommand {
   if (target === undefined) {
     return values.offline ? { kind: "offline", apply, ...output } : { kind: "local", apply, runs, ...output };
   }
-  const repo = isRepoSlug(target) ? target : parseGitHubRemoteUrl(target);
-  if (repo === undefined) throw usageError(`'${target}' is not a GitHub owner/repo`);
+  const repo = parseRepo(target);
   if (values.offline) {
     throw usageError(`--offline analyzes local workflows only, so it cannot profile ${repo}; drop one of them`);
   }
@@ -181,6 +227,45 @@ function parseCliArgs(argv: readonly string[]): CliCommand {
     throw usageError(`${flag} edits local workflow files, so it cannot target ${repo}; run it inside a clone of ${repo}`);
   }
   return { kind: "remote", repo, runs, ...output };
+}
+
+/** Collects positional and `--repos` targets in command-line order, keeping the first spelling of each repository. */
+function parseBenchmarkArgs(argv: readonly string[]): CliCommand {
+  const help = "skive benchmark --help";
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: attachNegativeRuns(argv),
+      allowPositionals: true,
+      strict: true,
+      tokens: true,
+      options: {
+        repos: { type: "string", multiple: true },
+        runs: { type: "string" },
+        format: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (error) {
+    throw usageError(parseArgsMessage(error), help);
+  }
+  const { values, tokens } = parsed;
+  if (values.help) return { kind: "help", usage: BENCHMARK_USAGE };
+  const targets = tokens.flatMap(token => {
+    if (token.kind === "positional") return [token.value];
+    if (token.kind !== "option" || token.name !== "repos" || token.value === undefined) return [];
+    const list = token.value.split(",").map(target => target.trim());
+    if (list.includes("")) throw usageError(`--repos has an empty entry in '${token.value}'`, help);
+    return list;
+  });
+  const repos = new Map<string, RepoSlug>();
+  for (const target of targets) {
+    const repo = parseRepo(target, help);
+    // GitHub owner and repository names are case-insensitive.
+    if (!repos.has(repo.toLowerCase())) repos.set(repo.toLowerCase(), repo);
+  }
+  if (!repos.size) throw usageError("benchmark needs at least one owner/repo", help);
+  return { kind: "benchmark", repos: [...repos.values()], runs: parseRuns(values.runs, help), format: parseFormat(values.format, help) };
 }
 
 /** Maps with at most `limit` calls in flight, preserving order. */
@@ -196,8 +281,7 @@ async function mapBounded<T, R>(items: readonly T[], limit: number, map: (item: 
 
 async function loadLive(
   command: Extract<RunCommand, { readonly kind: "local" | "remote" }>,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
+  { cwd, env, fetch }: Pick<Context, "cwd" | "env" | "fetch">,
 ): Promise<Workspace & { readonly source: Source }> {
   const repo = command.kind === "remote" ? command.repo : detectLocalGitHubRepo(cwd);
   if (repo === undefined) {
@@ -207,7 +291,7 @@ async function loadLive(
   const [{ resolveGitHubAuth }, { createGitHubClient, GitHubClientError }, { profileWorkflowRuns }] = await Promise.all([
     import("./github/auth.js"), import("./github/client.js"), import("./profiler/metrics.js"),
   ]);
-  const client = createGitHubClient({ auth: resolveGitHubAuth({ env }) });
+  const client = createGitHubClient({ auth: resolveGitHubAuth({ env }), ...(fetch ? { fetch } : {}) });
   try {
     if (command.kind === "local") {
       const workspace = readLocalWorkspace(cwd);
@@ -433,14 +517,12 @@ async function render(report: Report) {
   return [await renderHeader(report, format), ...buildSections(report).map(renderSection)].join("\n\n") + "\n";
 }
 
-async function execute(
-  command: RunCommand,
-  { cwd, env, stderr }: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly stderr: (text: string) => void },
-) {
+async function execute(command: RunCommand, context: Context) {
+  const { cwd, stderr } = context;
   // Offline mode must not load or call anything that can reach the network or spawn `gh`/`git`.
   const { source, ...workspace } = command.kind === "offline"
     ? { ...readLocalWorkspace(cwd), source: { kind: "offline" } satisfies Source }
-    : await loadLive(command, cwd, env);
+    : await loadLive(command, context);
   const telemetry: EngineTelemetry = source.kind === "live" ? { kind: "live", repoProfile: source.profile } : source;
   const apply = applyMode(command);
   const analysis = analyze(workspace, telemetry, apply === "unsafe", stderr);
@@ -448,24 +530,48 @@ async function execute(
   return render({ command, source, analysis, written });
 }
 
+/** Prints the report even when every repository failed, so JSON output stays parseable; exits 1 only then. */
+async function benchmark(command: BenchmarkCommand, { env, fetch, stdout, stderr }: Context) {
+  const [{ resolveGitHubAuth }, runner] = await Promise.all([import("./github/auth.js"), import("./benchmark/runner.js")]);
+  const report = await runner.runBenchmark({
+    repos: command.repos,
+    runs: command.runs,
+    auth: resolveGitHubAuth({ env }),
+    ...(fetch ? { fetch } : {}),
+  });
+  const render = { text: runner.renderBenchmarkText, md: runner.renderBenchmarkMarkdown, json: runner.renderBenchmarkJson };
+  stdout(render[command.format](report));
+  if (report.results.some(result => result.kind === "ok")) return 0;
+  stderr("skive: no repository could be profiled\n");
+  return 1;
+}
+
 export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<number> {
-  const stdout = io.stdout ?? (text => { process.stdout.write(text); });
-  const stderr = io.stderr ?? (text => { process.stderr.write(text); });
+  const context: Context = {
+    cwd: io.cwd ?? process.cwd(),
+    env: io.env ?? process.env,
+    fetch: io.fetch,
+    stdout: io.stdout ?? (text => { process.stdout.write(text); }),
+    stderr: io.stderr ?? (text => { process.stderr.write(text); }),
+  };
+  const { stdout, stderr } = context;
   try {
-    const command = parseCliArgs(argv);
+    const command = argv[0] === "benchmark" ? parseBenchmarkArgs(argv.slice(1)) : parseCliArgs(argv);
     switch (command.kind) {
       case "help":
-        stdout(USAGE);
+        stdout(command.usage);
         return 0;
       case "version":
         stdout(VERSION + "\n");
         return 0;
+      case "benchmark":
+        return await benchmark(command, context);
       default:
-        stdout(await execute(command, { cwd: io.cwd ?? process.cwd(), env: io.env ?? process.env, stderr }));
+        stdout(await execute(command, context));
         return 0;
     }
   } catch (error) {
-    const usage = error instanceof CliError && error.isUsage ? "Run `skive --help` for usage.\n" : "";
+    const usage = error instanceof CliError && error.help ? `Run \`${error.help}\` for usage.\n` : "";
     stderr(`skive: ${errorMessage(error)}\n${usage}`);
     return 1;
   }
