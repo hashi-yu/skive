@@ -7,7 +7,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "new-rule": "node scripts/new-rule.ts"
   },
   "dependencies": {
     "yaml": "^2.8.1"
