@@ -188,6 +188,7 @@ export interface WorkflowRun {
 export interface StepMetrics {
   readonly jobName: string;
   readonly stepName: string;
+  readonly runnerOs?: RunnerOs;
   readonly sampleCount: number;
   readonly p50Ms: number;
   readonly p95Ms: number;
@@ -202,6 +203,7 @@ export interface WorkflowProfile {
   readonly workflowId: number;
   readonly path: WorkflowPath;
   readonly runCount: number;
+  readonly prRunCount?: number;
   readonly observedSpanDays: number;
   readonly queueMs: number;
   readonly executionMs: number;
