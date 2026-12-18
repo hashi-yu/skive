@@ -1,0 +1,33 @@
+name: skive
+description: Flag GitHub Actions workflow regressions in pull requests and post ready-to-apply YAML speedups.
+inputs:
+  github-token:
+    description: >-
+      Token for reading the PR's files, base-branch run history, and workflow contents, and for
+      upserting the PR comment. Grant `contents: read`, `actions: read`, and `pull-requests: write`.
+    required: false
+    default: ${{ github.token }}
+  runs:
+    description: Completed base-branch runs to profile for savings estimates.
+    required: false
+    default: "20"
+  fail-on-regression:
+    description: Fail the check when the PR adds a safe finding that the base branch does not have.
+    required: false
+    default: "false"
+  comment:
+    description: Create or update a single PR comment with the report.
+    required: false
+    default: "true"
+outputs:
+  safe-findings:
+    description: Safe findings in the PR's changed workflows.
+  advisory-findings:
+    description: Advisory findings in the PR's changed workflows.
+  regressions:
+    description: Safe findings the PR introduces relative to the base branch.
+  estimated-minutes-saved:
+    description: Estimated monthly runner minutes the safe edits would save (0 when unmeasured).
+runs:
+  using: node24
+  main: dist/action.js
