@@ -233,3 +233,199 @@ describe("unified diff", () => {
     expect(createUnifiedDiff("ci", "x\n", "")).toBe(header + "@@ -1,1 +0,0 @@\n-x\n");
   });
 });
+
+const prefix = "jobs:\n  build:\n    steps:\n";
+const setup = "      - uses: actions/setup-node@v4\n";
+const firstInsert = { ...insert, anchor };
+
+describe("source-preserving edits", () => {
+  it.each([2, 3, 4])("adds only the requested line at %i-space indentation", width => {
+    const pad = " ".repeat(width);
+    const header = 'name: CI\r\nenv: {A: 0x1F, B: 1e3, C: +1, D: "\\u00e9"}\n\n\njobs:\n';
+    const job = [
+      " build:", "  if: >-", "   github.ref ==", "   'main'", "  steps:",
+      "  - run: >", "    echo", "    one", "", "", '  - run: "echo', '    two"',
+      "  - uses: test@v1", "  - run: echo done",
+    ].map(line => line.replace(/^ +/, spaces => pad.repeat(spaces.length))).join("\n") + "\n";
+    const tail = "\n # between jobs\n".replace(" #", pad + "#") + pad + "other: {}\n\n\n";
+    const input = header + job + tail;
+    expect(applyPatchOps(input, [timeout]).raw)
+      .toBe(header + job + pad.repeat(2) + "timeout-minutes: 20\n" + tail);
+  });
+
+  it("inserts a step in an indentless sequence and keeps local CRLF", () => {
+    const input = "name: CI\njobs:\r\n   build:\r\n      steps:\r\n      - uses: x\r\n";
+    expect(applyPatchOps(input, [firstInsert, set]).raw).toBe(input.replace("      - uses: x",
+      "      - uses: Swatinem/rust-cache@v2\r\n      - uses: x\r\n        with:\r\n           cache: npm"));
+  });
+
+  it.each(["", "\n", "\n        env: {A: b}\n"])("updates with in place before %j", ending => {
+    const input = prefix + setup + "        with: # inputs\n          depth: 0" + ending;
+    for (const ops of [[remove, set], [set, remove]]) {
+      expect(applyPatchOps(input, ops).raw).toBe(input.replace("depth: 0", "cache: npm"));
+    }
+  });
+
+  it.each(["", " null", " ~"])("keeps a null input comment for with:%s", value => {
+    const input = prefix + setup + "        with:" + value + " # inputs\n";
+    const result = applyPatchOps(input, [set]);
+    expect(result.raw).toBe(prefix + setup + "        with: # inputs\n          cache: npm\n");
+    expect(applyPatchOps(result.raw, [{ ...remove, key: "cache" }]).raw)
+      .toBe(prefix + setup + "        # inputs\n");
+  });
+
+  it("keeps flow siblings, spelling and inline comments", () => {
+    const input = prefix + setup + "        with: {depth: 0, os: ubuntu, n: 0x1F} # inputs\n";
+    expect(applyPatchOps(input, [remove, set]).raw)
+      .toBe(input.replace("depth: 0, ", "").replace("0x1F}", "0x1F, cache: npm}"));
+  });
+});
+
+describe("batch replay", () => {
+  it("does not infer an insertion from duplicate action repositories", () => {
+    const input = prefix + setup + setup + "        with: {cache: npm}\n";
+    const result = applyPatchOps(input, [{ ...firstInsert, step: { uses: "actions/setup-node@v4" } }, set]);
+    expect(result.appliedOps).toEqual([set]);
+    expect(result.raw).toBe(input.replace(setup, setup + "        with:\n          cache: npm\n"));
+  });
+
+  it("counts later insertions after a skipped insert for both delete and set", () => {
+    const input = prefix + setup + setup + "        with: {depth: 1}\n      - uses: Swatinem/rust-cache@v1\n";
+    const second = { ...insert, step: { uses: "foo/bar@v1", with: { depth: 2 } } };
+    const batch = [firstInsert, second, { ...remove, anchor: insert.anchor }, { ...set, anchor: insert.anchor }];
+    const result = applyPatchOps(input, batch);
+    expect(parseWorkflow(path, result.raw).jobs[0]?.steps.map(s => s.with))
+      .toEqual([undefined, { depth: 2 }, { cache: "npm" }, undefined]);
+    skipped(result.raw, batch, "already-present");
+  });
+
+  it("counts only successful insertions sharing one anchor", () => {
+    const input = prefix + "      - run: echo first\n" + setup;
+    const batch = [firstInsert, { ...firstInsert, step: { uses: "actions/setup-node@v1" } },
+      { ...set, anchor: insert.anchor }];
+    const first = applyPatchOps(input, batch);
+    expect(first.appliedOps).toHaveLength(2);
+    skipped(first.raw, batch, "already-present");
+  });
+
+  it.each([
+    [setup, { ...insert, step: { uses: "another/action@v1" } }, "anchor-not-found"],
+    [setup, { ...set, anchor: insert.anchor }, "anchor-not-found"],
+    ["      - run: npm install\n      - run: echo hi\n", replace, "target-text-not-found"],
+    [setup + "        with: *base\n", set, "alias-or-merge-key"],
+    [setup + "      - *base\n", { ...set, anchor: insert.anchor }, "alias-or-merge-key"],
+    [setup + "      - <<: *base\n", { ...set, anchor: insert.anchor }, "alias-or-merge-key"],
+  ] satisfies [string, YamlPatchOp, SkippedPatchReason][])("keeps skipped targets after insertion %j %j", (steps, op, reason) => {
+    const batch = [firstInsert, op];
+    const first = applyPatchOps("base: &base {cache: yarn}\n" + prefix + steps, batch);
+    expect(first.appliedOps).toEqual([firstInsert]);
+    expect(first.skippedOps).toEqual([{ op, reason }]);
+    expect(applyPatchOps(first.raw, batch)).toEqual({
+      raw: first.raw, appliedOps: [], skippedOps: [{ op: firstInsert, reason: "already-present" }, { op, reason }],
+    });
+  });
+
+  it("uses the shifted step for a still-needed edit", () => {
+    const input = prefix + "      - uses: Swatinem/rust-cache@v2\n" + setup;
+    expect(applyPatchOps(input, [firstInsert, set]).raw).toBe(input + "        with:\n          cache: npm\n");
+  });
+});
+
+describe("run spans", () => {
+  it.each(["npm ci", "npm install --prefer-offline", "wrap(npm install)"])("converges with %s", command => {
+    const op = { ...replace, replace: command };
+    const input = prefix + "      - run: npm install\n      - run: npm install && " + command + " && npm install\n";
+    const batch = [firstInsert, op];
+    const result = applyPatchOps(input, batch);
+    expect(parseWorkflow(path, result.raw).jobs[0]?.steps.map(s => s.run))
+      .toEqual([undefined, "npm install", [command, command, command].join(" && ")]);
+    skipped(result.raw, batch, "already-present");
+  });
+
+  it("detects a conflict at a later occurrence on the shifted step", () => {
+    const input = prefix + "      - uses: Swatinem/rust-cache@v2\n      - run: npm test && npm install\n";
+    const changes = [{ ...replace, anchor }, { ...replace, anchor, find: "npm", replace: "pnpm" }];
+    const result = applyPatchOps(input, [firstInsert, ...changes]);
+    expect(result.raw).toBe(input);
+    expect(result.skippedOps.map(s => s.reason)).toEqual(["already-present", "conflicting-op", "conflicting-op"]);
+  });
+});
+
+describe("alias and default boundaries", () => {
+  it.each(["&k cache: npm", "cache: [{foo: &k npm}]", "cache: {nested: {<<: *k}}", "cache: [*k]"])(
+    "protects keys and descendants for %s", entry => {
+      const input = (entry.includes("&k") ? "" : "base: &k {foo: bar}\n") +
+        prefix + setup + "        with:\n          " + entry + "\n      - run: *k\n";
+      skipped(input, [set], "alias-or-merge-key");
+      skipped(input, [{ ...remove, key: "cache" }], "alias-or-merge-key");
+    });
+
+  it("protects a top-level anchored key and nested definitions", () => {
+    const rename = { ...top, key: "name", value: "CI" };
+    skipped("&k name: old\ncopy: *k\n", [rename], "alias-or-merge-key");
+    skipped("name: [{inner: &k old}]\ncopy: *k\n", [rename], "alias-or-merge-key");
+  });
+
+  it("reads aliased jobs, runners, triggers, defaults, steps and fields at the use site", () => {
+    const input = `events: &events {push: {paths: [src]}}
+on: *events
+directory: &dir packages/app
+options: &options {run: {working-directory: *dir}}
+defaults: *options
+runner: &runner ubuntu-latest
+command: &command npm test
+suite: &steps
+  - &step {run: *command, working-directory: *dir}
+  - *step
+definitions: &jobs
+  build: {runs-on: *runner, steps: *steps}
+  lint: {defaults: {run: {working-directory: lib}}, steps: *steps}
+jobs: *jobs
+`;
+    const parsed = parseWorkflow(path, input);
+    expect(parsed.triggers).toEqual([{ name: "push", hasPaths: true, hasPathsIgnore: false }]);
+    expect(parsed.jobs.map(job => job.workingDirectory)).toEqual(["packages/app", "lib"]);
+    expect(parsed.jobs[0]?.runsOn).toBe("ubuntu-latest");
+    expect(parsed.jobs[0]?.steps).toEqual([anchor, insert.anchor].map(anchor =>
+      ({ anchor, run: "npm test", workingDirectory: "packages/app" })));
+    skipped(input, [timeout, set, filters], "alias-or-merge-key");
+  });
+
+  it("does not recursively expand cycles", () => {
+    expect(parseWorkflow(path, "on: &events [push, *events]").triggers.map(t => t.name)).toEqual(["push"]);
+  });
+
+  it("rejects unresolved aliases even in unrelated fields", () => {
+    for (const input of ["on: *missing", "env: {x: [*missing]}"]) {
+      expect(() => parseWorkflow(path, input)).toThrow(/Invalid workflow YAML: Unresolved alias/);
+      expect(() => applyPatchOps(input, [top])).toThrow(/Invalid workflow YAML: Unresolved alias/);
+    }
+  });
+});
+
+describe("adjacent edits", () => {
+  it("retains the next sequence item when removing the only property of a compact step", () => {
+    const input = prefix + "      - with: # note\n          depth: 1\n" + setup;
+    expect(applyPatchOps(input, [remove]).raw).toBe(prefix + "      - {}\n        # note\n" + setup);
+  });
+
+  it("keeps folded lines and header comments when editing a command", () => {
+    const input = prefix + "      - run: >- # build\n          npm install\n          --offline\n";
+    expect(applyPatchOps(input, [{ ...replace, anchor }]).raw).toBe(input.replace("npm install", "npm ci"));
+  });
+
+  it("emits nested appends in scope order without adding a terminal newline", () => {
+    const input = prefix + setup.trimEnd();
+    expect(applyPatchOps(input, [timeout, set, { ...top, key: "name", value: "CI" }]).raw)
+      .toBe(input + "\n        with:\n          cache: npm\n    timeout-minutes: 20\nname: CI");
+  });
+
+  it("preserves order for two inserted actions in a flow sequence", () => {
+    const input = "jobs: {build: {steps: [{run: echo}]}}";
+    const batch = [firstInsert, { ...firstInsert, step: { uses: "foo/bar@v2" } }, set];
+    const result = applyPatchOps(input, batch);
+    expect(parseWorkflow(path, result.raw).jobs[0]?.steps.map(s => s.uses ?? s.with))
+      .toEqual([firstInsert.step.uses, "foo/bar@v2", { cache: "npm" }]);
+    skipped(result.raw, batch, "already-present");
+  });
+});
