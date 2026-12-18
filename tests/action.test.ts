@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -73,9 +73,10 @@ describe("detectRegressions", () => {
       .toEqual([added]);
   });
 
-  it("does not flag a finding the base already has, even if its message changed", () => {
-    expect(detectRegressions([finding("missing-node-cache")], [{ ...finding("missing-node-cache"), message: "moved" }]))
-      .toEqual([]);
+  it("matches messages and consumes each identical occurrence once", () => {
+    const old = finding("missing-node-cache");
+    const added = { ...old, message: "another job" };
+    expect(detectRegressions([old], [added, old, old])).toEqual([added, old]);
   });
 
   it("flags every finding in a workflow the PR adds", () => {
@@ -183,6 +184,30 @@ const REGRESSION_ERROR = `::error file=${CI_PATH},title=skive regression (missin
 const PRE_EXISTING_NOTICE = `::notice file=${CI_PATH},title=skive (missing-concurrency-cancel)::`;
 
 describe("runAction dry run", () => {
+  it("deduplicates changed paths and checks base lockfiles independently", async () => {
+    const fixture = dryRunFixture({
+      base: { [CI_PATH]: HEAD_CI },
+      env: { SKIVE_CHANGED_FILES: `${CI_PATH}, ${CI_PATH}`, GITHUB_EVENT_NAME: "pull_request_target" },
+    });
+    const { stdout } = await run(fixture.env);
+    expect(stdout.split(REGRESSION_WARNING)).toHaveLength(2);
+    expect(readOutputs(fixture.output)).toMatchObject({ regressions: "1", "safe-findings": "2" });
+  });
+
+  it("attributes a missing timeout to the prepended job", async () => {
+    const job = (name: string) => `  ${name}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+    const fixture = dryRunFixture({
+      base: { [CI_PATH]: "jobs:\n" + job("old") },
+      head: { [CI_PATH]: "jobs:\n" + job("new") + job("old") },
+      env: { INPUT_FAIL_ON_REGRESSION: "true" },
+    });
+    const result = await run(fixture.env);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/::error .*missing-timeout-minutes.*Job "new" has no timeout-minutes/);
+    expect(result.stdout).toMatch(/::notice .*missing-timeout-minutes.*Job "old" has no timeout-minutes/);
+    expect(readFileSync(fixture.summary, "utf8")).toContain('Job "new" has no timeout-minutes');
+  });
+
   it("warns on a regression and exits 0 by default", async () => {
     const { code, stdout, stderr } = await run(dryRunFixture().env);
     expect(stderr).toBe("");
@@ -264,6 +289,7 @@ describe("runAction dry run", () => {
     const { code, stdout } = await run(fixture.env);
     expect(code).toBe(0);
     expect(stdout).toContain("::warning::skive: .github/workflows/gone.yml is not in GITHUB_WORKSPACE");
+    expect(readFileSync(fixture.summary, "utf8")).toContain("gone.yml`");
   });
 
   it("warns and skips a changed workflow whose YAML does not parse", async () => {
@@ -293,6 +319,15 @@ const FILES_ROUTE = `GET ${REPO_ROUTE}/pulls/${PR_NUMBER}/files?per_page=100`;
 const COMMENTS_ROUTE = `GET ${REPO_ROUTE}/issues/${PR_NUMBER}/comments?per_page=100`;
 const RUNS_ROUTE = `GET ${REPO_ROUTE}/actions/runs?status=completed&per_page=20&page=1&branch=main`;
 const BASE_CONTENT_ROUTE = `GET ${REPO_ROUTE}/contents/.github/workflows/ci.yml?ref=${BASE_SHA}`;
+
+const BASE_TREE = `GET ${REPO_ROUTE}/git/trees/${BASE_SHA}?recursive=1`;
+const HEAD_TREE = `GET ${REPO_ROUTE}/git/trees/${HEAD_SHA}?recursive=1`;
+const HEAD_CONTENT = BASE_CONTENT_ROUTE.replace(BASE_SHA, HEAD_SHA);
+const WITH_LOCK = { json: { tree: [{ type: "blob", path: "package-lock.json" }] } };
+const HEAD_FILE = { json: { type: "file", encoding: "base64", content: Buffer.from(HEAD_CI).toString("base64") } };
+const PATCH = `PATCH ${REPO_ROUTE}/issues/comments/42`;
+const POST = `POST ${REPO_ROUTE}/issues/${PR_NUMBER}/comments`;
+const BOT_COMMENT = { id: 42, user: { type: "Bot", login: "github-actions[bot]" }, body: "  " + COMMENT_MARKER };
 
 function iso(seconds: number) {
   return new Date(Date.UTC(2026, 11, 1) + seconds * 1000).toISOString();
@@ -325,6 +360,7 @@ function liveFixture(
   routes: Readonly<Record<string, Reply>>,
   env: NodeJS.ProcessEnv = {},
   head?: Readonly<Record<string, string>>,
+  headRepo = "acme/widgets",
 ) {
   const fixture = dryRunFixture(head ? { head } : {});
   const event = path.join(fixture.dir, "event.json");
@@ -334,7 +370,7 @@ function liveFixture(
     pull_request: {
       number: PR_NUMBER,
       base: { ref: "main", sha: BASE_SHA, repo: { full_name: "acme/widgets" } },
-      head: { ref: "feature", sha: HEAD_SHA, repo: { full_name: "acme/widgets" } },
+      head: { ref: "feature", sha: HEAD_SHA, repo: { full_name: headRepo } },
     },
   }));
   const github = mockGitHub({
@@ -346,6 +382,7 @@ function liveFixture(
       ],
     },
     [BASE_CONTENT_ROUTE]: { json: { type: "file", encoding: "base64", content: Buffer.from(BASE_CI).toString("base64") } },
+    [BASE_TREE]: WITH_LOCK,
     [COMMENTS_ROUTE]: { json: [] },
     [`POST ${REPO_ROUTE}/issues/${PR_NUMBER}/comments`]: { status: 201, json: { id: 43 } },
     ...baseRuns(),
@@ -368,6 +405,118 @@ function routesOf(calls: readonly Call[]) {
 }
 
 describe("runAction on a pull request", () => {
+  it.each([
+    { GITHUB_EVENT_NAME: "pull_request_target" },
+    { GITHUB_EVENT_NAME: "pull_request", GITHUB_SHA: BASE_SHA },
+  ])("checks remote HEAD contents and lockfiles for a base checkout %o", async env => {
+    const fixture = liveFixture({
+      [HEAD_CONTENT]: HEAD_FILE, [HEAD_TREE]: WITH_LOCK,
+    }, { ...env, INPUT_FAIL_ON_REGRESSION: "true" }, { [CI_PATH]: BASE_CI });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain(REGRESSION_ERROR);
+    expect(routesOf(fixture.calls)).toEqual(expect.arrayContaining([BASE_TREE, HEAD_TREE, HEAD_CONTENT]));
+  });
+
+  it("retries missing HEAD objects in the fork at the same SHA", async () => {
+    const fork = (route: string) => route.replace("acme/widgets", "fork/widgets");
+    const fixture = liveFixture({
+      [fork(HEAD_CONTENT)]: HEAD_FILE, [fork(HEAD_TREE)]: WITH_LOCK,
+    }, { GITHUB_EVENT_NAME: "pull_request_target" }, { [CI_PATH]: BASE_CI }, "fork/widgets");
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.stdout).toContain(REGRESSION_WARNING);
+    expect(routesOf(fixture.calls)).toEqual(expect.arrayContaining([HEAD_TREE, HEAD_CONTENT, fork(HEAD_TREE), fork(HEAD_CONTENT)]));
+  });
+
+  it("reports a missing remote HEAD file without substituting the local base", async () => {
+    const fixture = liveFixture({ [HEAD_TREE]: WITH_LOCK }, { GITHUB_EVENT_NAME: "pull_request_target" });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.stdout).toContain(`::warning::skive: skipped ${CI_PATH}`);
+    const body = readFileSync(fixture.summary, "utf8");
+    expect(body).toContain("1 changed workflow skipped");
+    expect(body).toContain("GitHub returned 404");
+    expect(body).not.toContain("Compared");
+    expect(body).not.toContain("No findings");
+    expect(routesOf(fixture.calls)).not.toContain(BASE_CONTENT_ROUTE);
+  });
+
+  it("retains the local HEAD override during a target event dry run", async () => {
+    const fixture = liveFixture({}, { GITHUB_EVENT_NAME: "pull_request_target", SKIVE_ACTION_DRY_RUN: "true" });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.stdout).toContain(REGRESSION_WARNING);
+    expect(routesOf(fixture.calls)).not.toContain(HEAD_TREE);
+    expect(routesOf(fixture.calls)).not.toContain(HEAD_CONTENT);
+  });
+
+  it("uses the merge checkout and the base tree when a PR adds a lockfile", async () => {
+    const fixture = liveFixture({
+      [BASE_CONTENT_ROUTE]: HEAD_FILE, [BASE_TREE]: { json: { tree: [] } },
+    }, { GITHUB_EVENT_NAME: "pull_request", GITHUB_SHA: "a".repeat(40) });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.stdout).toContain(REGRESSION_WARNING);
+    expect(routesOf(fixture.calls)).not.toContain(HEAD_CONTENT);
+  });
+
+  it("warns and falls back to checkout lockfiles if the base tree is unavailable", async () => {
+    const fixture = liveFixture({ [BASE_CONTENT_ROUTE]: HEAD_FILE, [BASE_TREE]: { status: 502, json: {} } });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("could not read the base tree");
+    expect(readOutputs(fixture.output)).toMatchObject({ regressions: "0" });
+  });
+
+  it("ignores human reports and quoted markers even from a bot", async () => {
+    const fixture = liveFixture({ [COMMENTS_ROUTE]: { json: [
+      { id: 1, body: COMMENT_MARKER, user: { type: "User" } },
+      { id: 2, body: COMMENT_MARKER, user: { login: "alice" } },
+      { ...BOT_COMMENT, body: "quoted " + COMMENT_MARKER },
+    ] } });
+    await run(fixture.env, fixture.fetch);
+    expect(routesOf(fixture.calls.filter(call => call.method !== "GET"))).toEqual([POST]);
+  });
+
+  it.each([403, 404])("creates a new report if PATCH returns %i", async status => {
+    const fixture = liveFixture({ [COMMENTS_ROUTE]: { json: [BOT_COMMENT] }, [PATCH]: { status, json: {} } });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(routesOf(fixture.calls).slice(-2)).toEqual([PATCH, POST]);
+    expect(result.stdout).toContain("PR comment created");
+  });
+
+  it.each(["removed", "reverted"])("clears an existing report after workflow changes are %s", async status => {
+    const fixture = liveFixture({
+      [FILES_ROUTE]: { json: status === "removed" ? [{ filename: CI_PATH, status }] : [] },
+      [COMMENTS_ROUTE]: { json: [BOT_COMMENT] }, [PATCH]: { json: {} },
+    });
+    await run(fixture.env, fixture.fetch);
+    expect(routesOf(fixture.calls)).toEqual([FILES_ROUTE, COMMENTS_ROUTE, PATCH]);
+    const body = readFileSync(fixture.summary, "utf8");
+    expect(body).toContain("No `.github/workflows` changes remain in this pull request.");
+    expect(fixture.calls.at(-1)?.body).toEqual({ body });
+  });
+
+  it("reports unparseable workflows in both destinations", async () => {
+    const fixture = liveFixture({}, {}, { [CI_PATH]: "jobs: [unclosed\n" });
+    const result = await run(fixture.env, fixture.fetch);
+    expect(result.stdout).toContain("::warning::skive: skipped");
+    const body = readFileSync(fixture.summary, "utf8");
+    expect(body).toContain("1 changed workflow skipped");
+    expect(body).toContain(CI_PATH);
+    expect(body).not.toContain("0 changed workflows");
+    expect(fixture.calls.at(-1)?.body).toEqual({ body });
+  });
+
+  it("keeps job IDs from injecting Markdown into comments and summaries", async () => {
+    const job = "x\n\n# PWNED heading\n\n@org/everyone ![](https://evil.example/t.png) <img> `code`";
+    const yaml = `jobs:\n  ${JSON.stringify(job)}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`;
+    const fixture = liveFixture({}, {}, { [CI_PATH]: yaml });
+    await run(fixture.env, fixture.fetch);
+    const body = readFileSync(fixture.summary, "utf8");
+    expect(fixture.calls.at(-1)?.body).toEqual({ body });
+    const prose = body.split("```diff")[0]!;
+    expect(prose).toContain("PWNED heading");
+    expect(prose).not.toMatch(/# PWNED|@org|!\[\]|<img>|`code`/);
+  });
+
   it("creates the PR comment with POST when no comment has the marker", async () => {
     const fixture = liveFixture({});
     const { code, stdout } = await run(fixture.env, fixture.fetch);
@@ -481,12 +630,19 @@ describe("runAction on a pull request", () => {
     expect(routesOf(fixture.calls).filter(route => route.includes("/issues/"))).toEqual([]);
   });
 
-  it("is a no-op that makes no further calls when the PR changes no workflow", async () => {
+  it("does not search for stale reports when comments are disabled", async () => {
+    const fixture = liveFixture({ [FILES_ROUTE]: { json: [] } }, { INPUT_COMMENT: "false" });
+    await run(fixture.env, fixture.fetch);
+    expect(routesOf(fixture.calls)).toEqual([FILES_ROUTE]);
+  });
+
+  it("only looks for a stale report when the PR changes no workflow", async () => {
     const fixture = liveFixture({ [FILES_ROUTE]: { json: [{ filename: "src/index.ts", status: "modified" }] } });
     const { code, stdout } = await run(fixture.env, fixture.fetch);
     expect(code).toBe(0);
     expect(stdout).toContain("changes no .github/workflows files");
-    expect(routesOf(fixture.calls)).toEqual([FILES_ROUTE]);
+    expect(routesOf(fixture.calls)).toEqual([FILES_ROUTE, COMMENTS_ROUTE]);
+    expect(() => readFileSync(fixture.summary)).toThrow();
   });
 
   it("is a no-op outside pull_request events", async () => {
@@ -537,6 +693,16 @@ describe("bundled dist/action.js", () => {
     expect(specifiers.length).toBeGreaterThan(0);
     const builtins = new Set(builtinModules);
     expect(specifiers.filter(specifier => !builtins.has(specifier.replace(/^node:/, "")))).toEqual([]);
+  });
+
+  it("runs through a symlink with --preserve-symlinks-main", () => {
+    const link = path.join(tempDir(), "linked.mjs");
+    symlinkSync(bundle, link);
+    const result = spawnSync(process.execPath, ["--preserve-symlinks-main", link], {
+      encoding: "utf8", env: dryRunFixture().env,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(REGRESSION_WARNING);
   });
 
   it("runs a dry-run base-vs-head comparison standalone", () => {

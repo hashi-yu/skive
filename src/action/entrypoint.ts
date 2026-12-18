@@ -5,7 +5,7 @@ import { analyzeWorkflows, type EngineTelemetry, type WorkflowAnalysis } from ".
 import type { GitHubAuth } from "../github/auth.js";
 import { createGitHubClient, GitHubClientError, type GitHubClient } from "../github/client.js";
 import { profileWorkflowRuns } from "../profiler/metrics.js";
-import { isWorkflowPath, parseRepoSlug, type Finding, type RepoSlug, type WorkflowPath } from "../types.js";
+import { isRepoSlug, isWorkflowPath, parseRepoSlug, type Finding, type RepoSlug, type WorkflowPath } from "../types.js";
 import { readLocalWorkspace, type LocalWorkspace } from "../workspace/local.js";
 
 export const COMMENT_MARKER = "<!-- skive-pr-comment -->";
@@ -30,6 +30,7 @@ interface PullRequestRef {
   readonly baseRef: string;
   readonly baseSha: string;
   readonly headSha: string;
+  readonly headRepo: RepoSlug | undefined;
 }
 
 interface ActionInputs {
@@ -40,6 +41,7 @@ interface ActionInputs {
   readonly comment: boolean;
   readonly dryRun: boolean;
   readonly workspace: string;
+  readonly remoteHead: boolean;
   readonly summaryPath: string | undefined;
   readonly outputPath: string | undefined;
   readonly apiBaseUrl: string;
@@ -77,7 +79,13 @@ interface FileReport {
   readonly regressions: readonly Finding[];
 }
 
+interface SkippedWorkflow {
+  readonly path: WorkflowPath;
+  readonly reason: string;
+}
+
 interface ActionReport {
+  readonly skipped: readonly SkippedWorkflow[];
   readonly files: readonly FileReport[];
   readonly telemetry: EngineTelemetry;
   readonly pullRequest: PullRequestRef | undefined;
@@ -117,12 +125,9 @@ export function workflowCommand(level: Level, properties: Readonly<Record<string
   return `::${level}${props ? " " + props : ""}::${escapeData(message)}\n`;
 }
 
-/**
- * Flags each `(path, ruleId)` finding that HEAD has more of than the base. Counting instead of
- * matching messages or lines keeps unrelated edits that shift a finding from reading as new.
- */
+/** Subtract matching occurrences so prepending a job cannot shift blame to another job. */
 export function detectRegressions(baseFindings: readonly Finding[], headFindings: readonly Finding[]): readonly Finding[] {
-  const keyOf = (finding: Finding) => JSON.stringify([finding.path, finding.ruleId]);
+  const keyOf = (finding: Finding) => JSON.stringify([finding.path, finding.ruleId, finding.message]);
   const remaining = new Map<string, number>();
   for (const finding of baseFindings) remaining.set(keyOf(finding), (remaining.get(keyOf(finding)) ?? 0) + 1);
   return headFindings.filter(finding => {
@@ -172,12 +177,17 @@ function parsePullRequest(eventPath: string | undefined): PullRequestRef | undef
   if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || !baseRef || !baseSha || !headSha) {
     throw new Error("the pull_request event payload lacks number, base.ref, base.sha, or head.sha");
   }
-  return { number, baseRef, baseSha, headSha };
+  const repo = isObject(head) ? head["repo"] : undefined;
+  const name = isObject(repo) ? repo["full_name"] : undefined;
+  return { number, baseRef, baseSha, headSha, headRepo: isRepoSlug(name) ? name : undefined };
 }
 
 function parseInputs(env: NodeJS.ProcessEnv): ActionInputs {
+  const pullRequest = parsePullRequest(env["GITHUB_EVENT_PATH"]);
+  const dryRun = env["SKIVE_ACTION_DRY_RUN"] === "true";
+  const baseWorkspace = env["SKIVE_BASE_WORKSPACE"] || undefined;
   const changedFiles = env["SKIVE_CHANGED_FILES"]?.trim()
-    ? env["SKIVE_CHANGED_FILES"].split(",").map(file => file.trim()).filter(isWorkflowPath)
+    ? [...new Set(env["SKIVE_CHANGED_FILES"].split(",").map(file => file.trim()).filter(isWorkflowPath))]
     : undefined;
   return {
     repo: parseRepoSlug(env["GITHUB_REPOSITORY"]),
@@ -185,14 +195,18 @@ function parseInputs(env: NodeJS.ProcessEnv): ActionInputs {
     runs: runsInput(env),
     failOnRegression: booleanInput(env, "fail-on-regression", false),
     comment: booleanInput(env, "comment", true),
-    dryRun: env["SKIVE_ACTION_DRY_RUN"] === "true",
+    dryRun,
     workspace: env["GITHUB_WORKSPACE"] || process.cwd(),
     summaryPath: env["GITHUB_STEP_SUMMARY"] || undefined,
     outputPath: env["GITHUB_OUTPUT"] || undefined,
     apiBaseUrl: env["GITHUB_API_URL"] || "https://api.github.com",
-    pullRequest: parsePullRequest(env["GITHUB_EVENT_PATH"]),
+    pullRequest,
+    remoteHead: !dryRun && !baseWorkspace && !!pullRequest && (
+      env["GITHUB_EVENT_NAME"] === "pull_request_target"
+      || (env["GITHUB_SHA"] === pullRequest.baseSha && pullRequest.baseSha !== pullRequest.headSha)
+    ),
     changedFiles,
-    baseWorkspace: env["SKIVE_BASE_WORKSPACE"] || undefined,
+    baseWorkspace,
   };
 }
 
@@ -254,13 +268,33 @@ function changedWorkflowOf(file: JsonObject): ChangedWorkflow[] {
 async function listChangedWorkflows(
   inputs: ActionInputs,
   network: Network,
-  head: LocalWorkspace,
+  head: LocalWorkspace | undefined,
 ): Promise<readonly ChangedWorkflow[] | undefined> {
   if (inputs.changedFiles) return inputs.changedFiles.map(file => ({ path: file, basePath: file }));
-  if (network.kind === "offline") return head.workflows.map(workflow => ({ path: workflow.path, basePath: workflow.path }));
+  if (network.kind === "offline") return head?.workflows.map(workflow => ({ path: workflow.path, basePath: workflow.path }));
   if (!inputs.pullRequest) return undefined;
   const files = await listAll(network.api, `/repos/${inputs.repo}/pulls/${inputs.pullRequest.number}/files`);
   return files.flatMap(changedWorkflowOf);
+}
+
+async function readHead<T>(repo: RepoSlug, pr: PullRequestRef, read: (repo: RepoSlug, sha: string) => Promise<T>) {
+  try {
+    return await read(repo, pr.headSha);
+  } catch (error) {
+    if (!(error instanceof GitHubClientError) || error.status !== 404 || !pr.headRepo || pr.headRepo === repo) throw error;
+    return read(pr.headRepo, pr.headSha);
+  }
+}
+
+async function baseRepoFiles(base: BaseSource, fallback: ReadonlySet<string>, warn: (message: string) => void) {
+  if (base.kind === "local") return readLocalWorkspace(base.dir).repoFiles;
+  try {
+    return await base.client.listRepoFiles(base.repo, base.sha);
+  } catch (error) {
+    if (!(error instanceof GitHubClientError)) throw error;
+    warn(`skive: could not read the base tree, using HEAD files for lockfile checks: ${error.message}`);
+    return fallback;
+  }
 }
 
 function baseSource(inputs: ActionInputs, network: Network): BaseSource {
@@ -350,8 +384,17 @@ function formatSavings(savings: Savings) {
   return `${savings.minutes.toFixed(1)} min/mo (${usd}/mo)`;
 }
 
+function singleLine(text: string) {
+  return text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ");
+}
+
+function markdownText(text: string) {
+  return singleLine(text)
+    .replace(/[&\\`[\]<>*#@!~|]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, char => `&#${char.charCodeAt(0)};`);
+}
+
 function code(text: string) {
-  return "`" + text.replaceAll("`", "'") + "`";
+  return "`" + singleLine(text).replaceAll("`", "'") + "`";
 }
 
 /** The fence outgrows any backtick run inside the diff, so workflow scripts cannot close it early. */
@@ -364,7 +407,7 @@ function fenced(language: string, body: string) {
 function findingItem(finding: Finding) {
   const savings = monthlySavings(finding);
   const estimate = savings === undefined ? "" : ` (${finding.savings.kind === "estimated" ? "est. " : ""}${formatSavings(savings)})`;
-  return `- ${code(finding.ruleId)} in ${code(finding.path)}: ${finding.message}${estimate}`;
+  return `- ${code(finding.ruleId)} in ${code(finding.path)}: ${markdownText(finding.message)}${estimate}`;
 }
 
 function telemetryNote(report: ActionReport) {
@@ -387,7 +430,12 @@ function renderReport(report: ActionReport): string {
     : `**${plural(totals.regressions, "regression")}** introduced · ${plural(totals.safe, "safe finding")} · `
       + `${plural(totals.advisory, "advisory suggestion")} in ${scope}`
       + (totals.monthly.minutes > 0 ? ` · safe edits save est. ${formatSavings(totals.monthly)}` : "");
-  const lines = [COMMENT_MARKER, "### skive workflow check", "", headline];
+  const lines = [COMMENT_MARKER, "### skive workflow check"];
+  if (report.files.length) lines.push("", headline);
+  if (report.skipped.length) {
+    lines.push("", `**${plural(report.skipped.length, "changed workflow")} skipped**`, "",
+      ...report.skipped.map(file => `- ${code(file.path)}: ${markdownText(file.reason)}`));
+  }
   if (regressions.length) lines.push("", "#### Regressions introduced by this PR", "", ...regressions.map(findingItem));
   if (safe.length) {
     lines.push("", "#### Safe optimizations", "", ...safe.map(findingItem));
@@ -397,7 +445,7 @@ function renderReport(report: ActionReport): string {
     lines.push("", "#### Advisory suggestions (optional, not auto-applied)", "", ...advisory.map(findingItem),
       "", "Review each before applying with `npx skive --apply-unsafe`.");
   }
-  lines.push("", `<sub>${telemetryNote(report)}</sub>`);
+  if (report.files.length) lines.push("", `<sub>${telemetryNote(report)}</sub>`);
   return lines.join("\n") + "\n";
 }
 
@@ -410,13 +458,30 @@ function outputLines(totals: Totals) {
   ].join("\n") + "\n";
 }
 
-async function upsertComment(api: RestApi, repo: RepoSlug, prNumber: number, body: string) {
+function isSkiveComment(comment: JsonObject) {
+  if (!stringAt(comment, "body")?.trimStart().startsWith(COMMENT_MARKER)) return false;
+  const user = comment["user"];
+  if (user === undefined) return true;
+  if (!isObject(user) || user["type"] === "User") return false;
+  const login = stringAt(user, "login");
+  return login === undefined ? user["type"] === "Bot" : login.endsWith("[bot]");
+}
+
+async function findComment(api: RestApi, repo: RepoSlug, prNumber: number) {
   const comments = await listAll(api, `/repos/${repo}/issues/${prNumber}/comments`);
-  const existing = comments.find(comment => stringAt(comment, "body")?.includes(COMMENT_MARKER));
-  const id = existing?.["id"];
-  if (typeof id === "number" && Number.isSafeInteger(id)) {
-    await api.request("PATCH", `/repos/${repo}/issues/comments/${id}`, { body });
-    return "updated";
+  const id = comments.find(isSkiveComment)?.["id"];
+  return typeof id === "number" && Number.isSafeInteger(id) ? id : undefined;
+}
+
+async function upsertComment(api: RestApi, repo: RepoSlug, prNumber: number, body: string) {
+  const id = await findComment(api, repo, prNumber);
+  if (id !== undefined) {
+    try {
+      await api.request("PATCH", `/repos/${repo}/issues/comments/${id}`, { body });
+      return "updated";
+    } catch (error) {
+      if (!(error instanceof GitHubClientError) || (error.status !== 403 && error.status !== 404)) throw error;
+    }
   }
   await api.request("POST", `/repos/${repo}/issues/${prNumber}/comments`, { body });
   return "created";
@@ -436,10 +501,23 @@ async function execute(inputs: ActionInputs, fetchImpl: typeof globalThis.fetch,
         client: createGitHubClient({ auth, fetch: fetchImpl, apiBaseUrl: inputs.apiBaseUrl }),
       };
 
-  const head = readLocalWorkspace(inputs.workspace);
+  const head = inputs.remoteHead ? undefined : readLocalWorkspace(inputs.workspace);
   const changed = await listChangedWorkflows(inputs, network, head);
   if (!changed?.length) {
     writeOutputs(totalsOf([]));
+    if (changed && inputs.comment && !inputs.dryRun && inputs.token && inputs.pullRequest && network.kind === "online") {
+      try {
+        const id = await findComment(network.api, inputs.repo, inputs.pullRequest.number);
+        if (id !== undefined) {
+          const body = COMMENT_MARKER + "\n### skive workflow check\n\nNo `.github/workflows` changes remain in this pull request.\n";
+          if (inputs.summaryPath) appendFileSync(inputs.summaryPath, body);
+          await network.api.request("PATCH", `/repos/${inputs.repo}/issues/comments/${id}`, { body });
+        }
+      } catch (error) {
+        if (!(error instanceof GitHubClientError)) throw error;
+        warn(`skive could not clear the PR comment: ${error.message}`);
+      }
+    }
     stdout(workflowCommand("notice", {}, changed
       ? "skive: this pull request changes no .github/workflows files; nothing to check."
       : "skive: no pull_request in this event; run skive on pull_request to check workflow changes."));
@@ -448,33 +526,55 @@ async function execute(inputs: ActionInputs, fetchImpl: typeof globalThis.fetch,
 
   const base = baseSource(inputs, network);
   const telemetry = await loadTelemetry(inputs, network, warn);
-  const headByPath = new Map(head.workflows.map(workflow => [workflow.path, workflow.raw]));
-  const analyze = (workflowPath: WorkflowPath, raw: string) =>
-    analyzeWorkflows([{ path: workflowPath, raw }], head.repoFiles, telemetry, { includeAdvisory: false }).workflows;
-  const files: FileReport[] = [];
-  for (const change of changed) {
-    const headRaw = headByPath.get(change.path);
-    if (headRaw === undefined) {
-      warn(`skive: ${change.path} is not in GITHUB_WORKSPACE; check out the pull request before running skive.`);
-      continue;
+  const pr = inputs.pullRequest;
+  const remote = network.kind === "online" && pr && inputs.remoteHead ? { client: network.client, pr } : undefined;
+  const headByPath = new Map(head?.workflows.map(workflow => [workflow.path, workflow.raw]));
+  let headFiles: ReadonlySet<string>;
+  if (remote) {
+    try {
+      headFiles = await readHead(inputs.repo, remote.pr, remote.client.listRepoFiles);
+    } catch (error) {
+      if (!(error instanceof GitHubClientError)) throw error;
+      warn(`skive: could not read the PR head tree, using workspace files for lockfile checks: ${error.message}`);
+      headFiles = readLocalWorkspace(inputs.workspace).repoFiles;
     }
+  } else {
+    headFiles = head?.repoFiles ?? new Set<string>();
+  }
+  let baseFiles: ReadonlySet<string> | undefined;
+  const analyze = (workflowPath: WorkflowPath, raw: string, repoFiles: ReadonlySet<string>) =>
+    analyzeWorkflows([{ path: workflowPath, raw }], repoFiles, telemetry, { includeAdvisory: false }).workflows;
+  const files: FileReport[] = [];
+  const skipped: SkippedWorkflow[] = [];
+  for (const change of changed) {
     let analysis: WorkflowAnalysis | undefined;
     try {
-      [analysis] = analyze(change.path, headRaw);
+      const headRaw = remote
+        ? await readHead(inputs.repo, remote.pr, (repo, sha) => remote.client.fetchWorkflowContent(repo, change.path, sha))
+        : headByPath.get(change.path);
+      if (headRaw === undefined) {
+        const reason = "is not in GITHUB_WORKSPACE; check out the pull request before running skive.";
+        skipped.push({ path: change.path, reason });
+        warn(`skive: ${change.path} ${reason}`);
+        continue;
+      }
+      [analysis] = analyze(change.path, headRaw, headFiles);
+      if (!analysis) throw new Error("no workflow analysis returned");
     } catch (error) {
+      skipped.push({ path: change.path, reason: errorMessage(error) });
       warn(`skive: skipped ${change.path}: ${errorMessage(error)}`);
       continue;
     }
-    if (analysis === undefined) continue;
     const baseContent = await readBase(base, change.basePath);
     let baseFindings: readonly Finding[] = [];
     if (baseContent.kind === "unavailable") {
       warn(`skive: could not read the base version of ${change.path}, so it is not checked for regressions: ${baseContent.reason}`);
       baseFindings = safeFindings(analysis);
     } else if (baseContent.kind === "found") {
+      baseFiles ??= await baseRepoFiles(base, headFiles, warn);
       try {
-        // The base is analyzed under the HEAD path and repo files so only the workflow edit can differ.
-        baseFindings = analyze(change.path, baseContent.raw).flatMap(safeFindings);
+        // Use the new path for identity across renames, but the base tree for lockfile checks.
+        baseFindings = analyze(change.path, baseContent.raw, baseFiles).flatMap(safeFindings);
       } catch (error) {
         warn(`skive: the base version of ${change.path} does not parse, so all its findings count as new: ${errorMessage(error)}`);
       }
@@ -492,12 +592,12 @@ async function execute(inputs: ActionInputs, fetchImpl: typeof globalThis.fetch,
     }
   }
 
-  const report: ActionReport = { files, telemetry, pullRequest: inputs.pullRequest };
+  const report: ActionReport = { files, skipped, telemetry, pullRequest: inputs.pullRequest };
   const totals = totalsOf(files);
   const markdown = renderReport(report);
   if (inputs.summaryPath) appendFileSync(inputs.summaryPath, markdown);
   writeOutputs(totals);
-  stdout(`skive: ${plural(files.length, "changed workflow")} · ${plural(totals.regressions, "regression")} · `
+  stdout(`skive: ${plural(changed.length, "changed workflow")} · ${plural(totals.regressions, "regression")} · `
     + `${totals.safe} safe, ${totals.advisory} advisory\n`);
 
   if (!inputs.comment) {
@@ -534,7 +634,7 @@ function isEntrypoint() {
   const script = process.argv[1];
   if (script === undefined) return false;
   try {
-    return realpathSync(script) === fileURLToPath(import.meta.url);
+    return realpathSync(script) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }
