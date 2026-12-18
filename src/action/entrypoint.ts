@@ -125,15 +125,39 @@ export function workflowCommand(level: Level, properties: Readonly<Record<string
   return `::${level}${props ? " " + props : ""}::${escapeData(message)}\n`;
 }
 
-/** Subtract matching occurrences so prepending a job cannot shift blame to another job. */
+/**
+ * Subtract matching occurrences in two passes: exact `(path, ruleId, message)` first so prepending
+ * a new job never blames an untouched job, then remaining `(path, ruleId)` pairs so shifting a step
+ * number or renaming a job does not turn a pre-existing finding into a new regression.
+ */
 export function detectRegressions(baseFindings: readonly Finding[], headFindings: readonly Finding[]): readonly Finding[] {
-  const keyOf = (finding: Finding) => JSON.stringify([finding.path, finding.ruleId, finding.message]);
-  const remaining = new Map<string, number>();
-  for (const finding of baseFindings) remaining.set(keyOf(finding), (remaining.get(keyOf(finding)) ?? 0) + 1);
-  return headFindings.filter(finding => {
-    const count = remaining.get(keyOf(finding)) ?? 0;
-    remaining.set(keyOf(finding), count - 1);
-    return count <= 0;
+  const exactKey = (finding: Finding) => JSON.stringify([finding.path, finding.ruleId, finding.message]);
+  const ruleKey = (finding: Finding) => JSON.stringify([finding.path, finding.ruleId]);
+  const exactRemaining = new Map<string, number>();
+  const ruleRemaining = new Map<string, number>();
+  for (const finding of baseFindings) {
+    exactRemaining.set(exactKey(finding), (exactRemaining.get(exactKey(finding)) ?? 0) + 1);
+    ruleRemaining.set(ruleKey(finding), (ruleRemaining.get(ruleKey(finding)) ?? 0) + 1);
+  }
+  const unmatchedHead: Finding[] = [];
+  for (const finding of headFindings) {
+    const exact = exactKey(finding);
+    const count = exactRemaining.get(exact) ?? 0;
+    if (count > 0) {
+      exactRemaining.set(exact, count - 1);
+      ruleRemaining.set(ruleKey(finding), (ruleRemaining.get(ruleKey(finding)) ?? 0) - 1);
+    } else {
+      unmatchedHead.push(finding);
+    }
+  }
+  return unmatchedHead.filter(finding => {
+    const rule = ruleKey(finding);
+    const count = ruleRemaining.get(rule) ?? 0;
+    if (count > 0) {
+      ruleRemaining.set(rule, count - 1);
+      return false;
+    }
+    return true;
   });
 }
 
@@ -458,18 +482,31 @@ function outputLines(totals: Totals) {
   ].join("\n") + "\n";
 }
 
-function isSkiveComment(comment: JsonObject) {
-  if (!stringAt(comment, "body")?.trimStart().startsWith(COMMENT_MARKER)) return false;
-  const user = comment["user"];
+const COMMENT_HEADER = `${COMMENT_MARKER}\n### skive workflow check`;
+
+function isBotAuthor(user: unknown) {
   if (user === undefined) return true;
-  if (!isObject(user) || user["type"] === "User") return false;
+  if (!isObject(user)) return false;
   const login = stringAt(user, "login");
-  return login === undefined ? user["type"] === "Bot" : login.endsWith("[bot]");
+  return user["type"] === "Bot" || (login !== undefined && login.endsWith("[bot]"));
+}
+
+function isBotSkiveComment(comment: JsonObject) {
+  return Boolean(stringAt(comment, "body")?.trimStart().startsWith(COMMENT_MARKER)) && isBotAuthor(comment["user"]);
+}
+
+function isSkiveComment(comment: JsonObject) {
+  const body = stringAt(comment, "body")?.trimStart();
+  if (!body?.startsWith(COMMENT_MARKER)) return false;
+  if (isBotAuthor(comment["user"])) return true;
+  // A PAT posts as user.type === "User": require skive's own full header so quoted markers are
+  // ignored, and let upsertComment fall back to POST if PATCH returns 403/404 on another user's comment.
+  return body.startsWith(COMMENT_HEADER);
 }
 
 async function findComment(api: RestApi, repo: RepoSlug, prNumber: number) {
   const comments = await listAll(api, `/repos/${repo}/issues/${prNumber}/comments`);
-  const id = comments.find(isSkiveComment)?.["id"];
+  const id = (comments.find(isBotSkiveComment) ?? comments.find(isSkiveComment))?.["id"];
   return typeof id === "number" && Number.isSafeInteger(id) ? id : undefined;
 }
 

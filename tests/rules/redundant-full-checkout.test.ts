@@ -158,8 +158,16 @@ jobs:
     "git merge-base HEAD origin/main",
     "git tag --list 'v*'",
     "npx semantic-release",
+    "npx --no-install semantic-release",
     "pnpm changeset version",
+    "pnpm exec changeset publish",
+    "yarn run release-it",
     "npx release-it --ci",
+    'VERSION="$(git describe --tags)"',
+    'echo "tag=$(git describe --tags)" >> "$GITHUB_OUTPUT"',
+    "if git describe --tags --exact-match; then echo tagged; fi",
+    "(git log --oneline -5)",
+    "echo $((1 << 2))\n          git describe --tags",
   ])("skips jobs that run `%s`", command => {
     expect(run(workflow({ steps: `      - run: |\n          npm ci\n          ${command}\n` })).findings).toEqual([]);
   });

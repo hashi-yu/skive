@@ -248,6 +248,42 @@ describe("runAction dry run", () => {
     expect(readOutputs(fixture.output)).toMatchObject({ regressions: "2", "safe-findings": "2" });
   });
 
+  it("does not turn a shifted step number or renamed job into a regression", async () => {
+    const base = `name: CI
+on: pull_request
+concurrency:
+  group: ci
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install
+`;
+    const head = `name: CI
+on: pull_request
+concurrency:
+  group: ci
+  cancel-in-progress: true
+jobs:
+  unit-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo hello
+      - run: npm install
+`;
+    const fixture = dryRunFixture({
+      base: { [CI_PATH]: base, "package.json": "{}\n", "package-lock.json": "{}\n" },
+      head: { [CI_PATH]: head, "package.json": "{}\n", "package-lock.json": "{}\n" },
+      env: { "INPUT_FAIL-ON-REGRESSION": "true" },
+    });
+    const { code } = await run(fixture.env);
+    expect(code).toBe(0);
+    expect(readOutputs(fixture.output)).toMatchObject({ regressions: "0", "safe-findings": "2" });
+  });
+
   it("writes the job summary and step outputs", async () => {
     const fixture = dryRunFixture();
     await run(fixture.env);
@@ -643,6 +679,23 @@ describe("runAction on a pull request", () => {
     expect(stdout).toContain("changes no .github/workflows files");
     expect(routesOf(fixture.calls)).toEqual([FILES_ROUTE, COMMENTS_ROUTE]);
     expect(() => readFileSync(fixture.summary)).toThrow();
+  });
+
+  it("updates a PAT-authored skive comment in place instead of creating duplicates", async () => {
+    const existing = {
+      id: 77,
+      user: { login: "alice", type: "User" },
+      body: `${COMMENT_MARKER}\n### skive workflow check\n\nprevious report`,
+    };
+    const fixture = liveFixture({
+      [COMMENTS_ROUTE]: { json: [existing] },
+      [`PATCH ${REPO_ROUTE}/issues/comments/77`]: { json: { id: 77 } },
+    });
+    const { code, stdout } = await run(fixture.env, fixture.fetch);
+    expect(code).toBe(0);
+    expect(stdout).toContain("skive: PR comment updated.");
+    expect(fixture.calls.filter(call => call.method !== "GET").map(call => `${call.method} ${call.route}`))
+      .toEqual([`PATCH ${REPO_ROUTE}/issues/comments/77`]);
   });
 
   it("is a no-op outside pull_request events", async () => {

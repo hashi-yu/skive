@@ -48,16 +48,19 @@ export function runnerOs(job: ParsedJob): RunnerOs {
   return /macos|osx/i.test(labels) ? "macos" : "linux";
 }
 
-// Keep quoted and escaped words opaque, so their contents cannot introduce commands.
-// Unknown heredoc delimiters make the rest of the script unsafe to interpret.
+// Keep quoted and escaped words opaque, while still descending into double-quoted command
+// substitutions (`"$(...)"` / `` "`...`" ``). Unknown heredoc delimiters make the rest unsafe.
 export function shellCommands(run: string): string[] {
   const commands: string[] = [];
   const documents: { end: string; tabs: boolean }[] = [];
-  const substitutions: { close: string; outer: string }[] = [];
+  const substitutions: { close: string; outer: string; quote: string }[] = [];
   let quote = "";
+  let arithDepth = 0;
   let command = "";
   function flush() {
-    const executable = command.trim().replace(/^(?:(?:[a-zA-Z_]\w*=\S*|sudo|env|time|exec)\s+)+/, "");
+    const executable = command.trim()
+      .replace(/^(?:(?:if|elif|while|until|then|do|else|!)\s+)+/, "")
+      .replace(/^(?:(?:[a-zA-Z_]\w*=\S*|sudo|env|time|exec)\s+)+/, "");
     if (executable) commands.push(executable);
     command = "";
   }
@@ -70,6 +73,17 @@ export function shellCommands(run: string): string[] {
     let continued = false;
     for (let i = 0; i < line.length; i++) {
       const char = line.charAt(i);
+      if (arithDepth > 0) {
+        if (line.startsWith("((", i)) {
+          arithDepth++;
+          i++;
+        } else if (line.startsWith("))", i)) {
+          arithDepth--;
+          i++;
+          if (arithDepth === 0 && !quote) command += "_";
+        }
+        continue;
+      }
       if (char === "\\" && quote !== "'") {
         // Never synthesize a literal command match across a line continuation.
         if (++i === line.length) continued = true;
@@ -77,6 +91,18 @@ export function shellCommands(run: string): string[] {
         continue;
       }
       if (quote) {
+        if (quote === '"' && line.startsWith("$((", i)) {
+          arithDepth = 1;
+          i += 2;
+          continue;
+        }
+        if (quote === '"' && (char === "`" || line.startsWith("$(", i))) {
+          substitutions.push({ close: char === "$" ? ")" : char, outer: command, quote });
+          quote = "";
+          command = "";
+          if (char === "$") i++;
+          continue;
+        }
         if (char === quote) quote = "";
         continue;
       }
@@ -85,6 +111,9 @@ export function shellCommands(run: string): string[] {
         command += "_";
       } else if (char === "#" && (!command || /\s$/.test(command))) {
         break;
+      } else if (line.startsWith("$((", i)) {
+        arithDepth = 1;
+        i += 2;
       } else if (line.startsWith("<<", i)) {
         const match = /^<<(-?)\s*(['"]?)([\w.-]+)\2(?=\s|[;&|<>]|$)/.exec(line.slice(i));
         if (!match) return commands;
@@ -93,18 +122,20 @@ export function shellCommands(run: string): string[] {
         i += match[0].length - 1;
       } else if (char === substitutions.at(-1)?.close) {
         flush();
-        command = substitutions.pop()!.outer + "_";
+        const frame = substitutions.pop()!;
+        quote = frame.quote;
+        command = quote ? frame.outer : frame.outer + "_";
       } else if (char === "`" || line.startsWith("$(", i)) {
-        substitutions.push({ close: char === "$" ? ")" : char, outer: command });
+        substitutions.push({ close: char === "$" ? ")" : char, outer: command, quote: "" });
         command = "";
         if (char === "$") i++;
-      } else if (";&|".includes(char)) {
+      } else if (";&|(){}".includes(char)) {
         flush();
       } else {
         command += char;
       }
     }
-    if (!quote && !continued) flush();
+    if (!quote && arithDepth === 0 && !continued) flush();
   }
   return commands;
 }
@@ -116,11 +147,11 @@ export function invokes(step: ParsedStep, pattern: RegExp): boolean {
     if (!match) return false;
     if (match.index === 0) return true;
     // Some rule patterns describe subcommands (python -m pip, pipx install poetry,
-    // npx semantic-release) or the official Poetry installer URL.
+    // npx semantic-release, pnpm exec changeset, yarn run release-it) or the Poetry installer URL.
     const prefix = command.slice(0, match.index);
     return (/^python[0-9.]* -m $/.test(prefix) && match[0].startsWith("pip"))
       || (/^(?:pipx?|pip3) $/.test(prefix) && match[0].startsWith("install"))
-      || /^(?:npx |pnpm |yarn |npm exec )$/.test(prefix)
+      || /^(?:npx|pnpm(?:\s+(?:exec|dlx|run))?|yarn(?:\s+(?:exec|dlx|run))?|npm\s+exec)(?:\s+--?[a-zA-Z0-9-]+(?:=\S+)?)*\s+(?:--\s+)?$/.test(prefix)
       || (/^(?:curl|wget)\s/.test(prefix) && match[0] === "install.python-poetry.org");
   });
 }
