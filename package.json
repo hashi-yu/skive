@@ -1,9 +1,17 @@
 {
   "name": "skive",
   "version": "0.1.0",
+  "description": "Profile real GitHub Actions runs and generate format-preserving YAML diffs that speed up CI",
+  "keywords": ["github-actions", "ci", "optimization", "profiler", "yaml", "cli", "devops"],
+  "homepage": "https://github.com/hashi-yu/skive#readme",
+  "bugs": { "url": "https://github.com/hashi-yu/skive/issues" },
+  "repository": { "type": "git", "url": "git+https://github.com/hashi-yu/skive.git" },
+  "license": "MIT",
   "type": "module",
   "engines": { "node": ">=20" },
+  "packageManager": "pnpm@11.28.5",
   "bin": { "skive": "./dist/cli.js" },
+  "files": ["dist/cli.js"],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsup",

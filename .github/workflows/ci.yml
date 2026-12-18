@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          # pnpm 11 needs Node 22.13+; the standalone build bundles its own Node, so it also runs on the Node 20 leg.
+          standalone: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Check skive's own workflows have no safe findings
+        run: |
+          set -o pipefail
+          node dist/cli.js --offline --format json | node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync(0, "utf8"));
+            const analyzed = new Set(report.workflows.map(workflow => workflow.path));
+            const missing = fs.readdirSync(".github/workflows")
+              .filter(name => /\.ya?ml$/.test(name))
+              .map(name => `.github/workflows/${name}`)
+              .filter(path => !analyzed.has(path));
+            const safe = report.findings.filter(finding => finding.tier === "safe");
+            for (const path of missing) console.log(`::error file=${path}::skive could not analyze this workflow`);
+            for (const finding of safe) console.log(`::error file=${finding.path}::${finding.ruleId}: ${finding.message}`);
+            console.log(`skive: ${analyzed.size} workflows analyzed, ${safe.length} safe findings`);
+            if (missing.length || safe.length) process.exitCode = 1;
+          '
