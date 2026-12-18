@@ -189,18 +189,25 @@ async function mapBounded<T, R>(items: readonly T[], limit: number, map: (item: 
   const results: R[] = [];
   const queue = items.entries();
   let failed = false;
+  let hasError = false;
+  let firstError: unknown;
   const worker = async () => {
     for (const [index, item] of queue) {
       if (failed) return;
       try {
         results[index] = await map(item);
       } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
         failed = true;
-        throw error;
+        return;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (hasError) throw firstError;
   return results;
 }
 
@@ -306,16 +313,50 @@ export function createGitHubClient(options: {
     return list.filter(isObject);
   }
 
-  async function rootFiles(repo: RepoSlug, ref: string) {
-    const body = await getJson(`/repos/${repo}/contents${refQuery(ref)}`);
+  async function directoryFiles(repo: RepoSlug, path: string, ref: string, ignoreNotFound = false) {
+    const suffix = path === "" ? "" : "/" + encodePath(path);
+    const request = `/repos/${repo}/contents${suffix}${refQuery(ref)}`;
+    let body: unknown;
+    try {
+      body = await getJson(request);
+    } catch (error) {
+      if (ignoreNotFound && error instanceof GitHubClientError && error.status === 404) return [];
+      throw error;
+    }
     if (!Array.isArray(body)) {
-      throw new GitHubClientError(`GitHub API returned an unexpected response for GET /repos/${repo}/contents: expected a directory listing.`);
+      throw new GitHubClientError(`GitHub API returned an unexpected response for GET ${request}: expected a directory listing.`);
     }
     return body.filter(isObject).flatMap(entry => {
-      const path = stringAt(entry, "path");
+      const entryPath = stringAt(entry, "path");
       const type = stringAt(entry, "type");
-      return path && (type === "file" || type === "symlink") ? [path] : [];
+      return entryPath && (type === "file" || type === "symlink") ? [entryPath] : [];
     });
+  }
+
+  async function fetchRunJobs(repo: RepoSlug, runId: number): Promise<JobRun[]> {
+    const base = `/repos/${repo}/actions/runs/${runId}/jobs`;
+    const fetchPage = async (query: string) => {
+      const body = await getObject(base + query);
+      const list = body["jobs"];
+      if (!Array.isArray(list)) {
+        throw new GitHubClientError(`GitHub API returned an unexpected response for GET ${base}${query}: missing "jobs" array.`);
+      }
+      const rawJobs = list.filter(isObject);
+      return { totalCount: integerAt(body, "total_count"), rawCount: rawJobs.length, jobs: rawJobs.flatMap(parseJob) };
+    };
+    const first = await fetchPage("?per_page=100");
+    const jobs = [...first.jobs];
+    let fetched = first.rawCount;
+    if (first.totalCount !== undefined && fetched < first.totalCount && first.rawCount > 0) {
+      for (let page = 2; page <= 10 && fetched < first.totalCount; page++) {
+        const next = await fetchPage(`?per_page=100&page=${page}`);
+        if (next.rawCount === 0) break;
+        jobs.push(...next.jobs);
+        fetched += next.rawCount;
+        if (next.rawCount < 100) break;
+      }
+    }
+    return jobs;
   }
 
   return {
@@ -364,27 +405,37 @@ export function createGitHubClient(options: {
         const path = stringAt(entry, "path")?.replace(/^\/+/, "");
         return path && entry["type"] === "blob" ? [path] : [];
       }));
-      // A truncated tree may miss any file, so at least make the root listing complete.
-      if (tree["truncated"] === true) for (const path of await rootFiles(repo, resolvedRef)) files.add(path);
+      // A truncated tree may miss any file, so at least make the root listing and workflows complete.
+      if (tree["truncated"] === true) {
+        for (const path of await directoryFiles(repo, "", resolvedRef)) files.add(path);
+        for (const path of await directoryFiles(repo, ".github/workflows", resolvedRef, true)) files.add(path);
+      }
       return files;
     },
 
     async fetchWorkflowRuns(repo, { runs, branch }) {
       if (!Number.isSafeInteger(runs) || runs < 1) throw new RangeError("runs must be a positive integer");
       const perPage = Math.min(100, runs);
-      const listed: JsonObject[] = [];
-      for (let page = 1; listed.length < runs; page++) {
+      const maxPages = Math.max(10, Math.ceil(runs / perPage) + 5);
+      const seenRunIds = new Set<number>();
+      const summaries: RunSummary[] = [];
+      for (let page = 1; page <= maxPages; page++) {
         const query = new URLSearchParams({ status: "completed", per_page: String(perPage), page: String(page) });
         if (branch !== undefined) query.set("branch", branch);
         const batch = await getList(`/repos/${repo}/actions/runs?${query}`, "workflow_runs");
-        listed.push(...batch);
-        if (batch.length < perPage) break;
+        for (const run of batch) {
+          const id = integerAt(run, "id");
+          if (id === undefined || seenRunIds.has(id)) continue;
+          seenRunIds.add(id);
+          const [summary] = parseRunSummary(run, repo);
+          if (summary === undefined) continue;
+          summaries.push(summary);
+          if (summaries.length >= runs) break;
+        }
+        if (summaries.length >= runs || batch.length === 0 || batch.length < perPage) break;
       }
-      const summaries = listed.slice(0, runs).flatMap(run => parseRunSummary(run, repo));
-      return mapBounded(summaries, maxConcurrency, async summary => {
-        const jobs = await getList(`/repos/${repo}/actions/runs/${summary.id}/jobs?per_page=100`, "jobs");
-        return toWorkflowRun(summary, jobs.flatMap(parseJob));
-      });
+      return mapBounded(summaries.slice(0, runs), maxConcurrency, async summary =>
+        toWorkflowRun(summary, await fetchRunJobs(repo, summary.id)));
     },
   };
 }

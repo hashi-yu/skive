@@ -326,6 +326,110 @@ describe("createGitHubClient", () => {
       expect(client.requestCount).toBe(3);
     });
 
+    it("waits for in-flight job requests to finish before rejecting", async () => {
+      let inFlight = 0;
+      const requestedJobs: number[] = [];
+      const github = fakeGitHub(async url => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          return json({ workflow_runs: Array.from({ length: 5 }, (_, index) => apiRun({ id: index + 1 })) });
+        }
+        const runId = Number(url.pathname.split("/").at(-2));
+        requestedJobs.push(runId);
+        inFlight++;
+        try {
+          if (runId === 2) return new Response("{}", { status: 500 });
+          await new Promise(resolve => setTimeout(resolve, 25));
+          return json({ jobs: [] });
+        } finally {
+          inFlight--;
+        }
+      });
+      const client = createGitHubClient({ auth: anonymous, fetch: github.fetch, maxConcurrency: 3 });
+      await expect(client.fetchWorkflowRuns(repo, { runs: 5 })).rejects.toBeInstanceOf(GitHubClientError);
+      expect(inFlight).toBe(0);
+      expect(requestedJobs.sort((a, b) => a - b)).toEqual([1, 2, 3]);
+      expect(client.requestCount).toBe(4);
+    });
+
+    it("keeps paging past dynamic runs until it has enough valid runs", async () => {
+      const github = fakeGitHub(url => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          if (url.searchParams.get("page") === "1") {
+            return json({
+              workflow_runs: [
+                apiRun({ id: 1, path: "dynamic/dependabot/dependabot-updates" }),
+                apiRun({ id: 2, path: "dynamic/github-code-scanning/codeql" }),
+              ],
+            });
+          }
+          return json({ workflow_runs: [apiRun({ id: 3 })] });
+        }
+        if (url.pathname.endsWith("/runs/3/jobs")) return json({ total_count: 0, jobs: [] });
+        return new Response("unexpected", { status: 500 });
+      });
+      const runs = await createGitHubClient({ auth: anonymous, fetch: github.fetch })
+        .fetchWorkflowRuns(repo, { runs: 2 });
+      expect(runs.map(run => run.id)).toEqual([3]);
+      expect(github.requests.map(request => request.url.pathname + request.url.search)).toEqual([
+        "/repos/octo-org/octo-repo/actions/runs?status=completed&per_page=2&page=1",
+        "/repos/octo-org/octo-repo/actions/runs?status=completed&per_page=2&page=2",
+        "/repos/octo-org/octo-repo/actions/runs/3/jobs?per_page=100",
+      ]);
+    });
+
+    it("deduplicates run IDs across pages before fetching jobs", async () => {
+      const github = fakeGitHub(url => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          return json({
+            workflow_runs: url.searchParams.get("page") === "1"
+              ? [apiRun({ id: 103 }), apiRun({ id: 102 }), apiRun({ id: 101 }), apiRun({ id: 102 })]
+              : [apiRun({ id: 102 }), apiRun({ id: 101 }), apiRun({ id: 100 })],
+          });
+        }
+        if (url.pathname.endsWith("/jobs")) return json({ total_count: 0, jobs: [] });
+        return new Response("unexpected", { status: 500 });
+      });
+      const client = createGitHubClient({ auth: anonymous, fetch: github.fetch });
+      const runs = await client.fetchWorkflowRuns(repo, { runs: 4 });
+      expect(runs.map(run => run.id)).toEqual([103, 102, 101, 100]);
+      const jobRequests = github.requests.filter(request => request.url.pathname.endsWith("/jobs"));
+      expect(jobRequests.map(request => request.url.pathname).sort()).toEqual([
+        "/repos/octo-org/octo-repo/actions/runs/100/jobs",
+        "/repos/octo-org/octo-repo/actions/runs/101/jobs",
+        "/repos/octo-org/octo-repo/actions/runs/102/jobs",
+        "/repos/octo-org/octo-repo/actions/runs/103/jobs",
+      ]);
+    });
+
+    it("fetches every page of jobs when a run has more than 100 jobs", async () => {
+      const github = fakeGitHub(url => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          return json({ workflow_runs: [apiRun({ id: 500 })] });
+        }
+        if (url.pathname.endsWith("/runs/500/jobs")) {
+          const page = url.searchParams.get("page") ?? "1";
+          if (page === "1") {
+            return json({
+              total_count: 101,
+              jobs: Array.from({ length: 100 }, (_, index) => apiJob({ id: index + 1, name: `job-${index}` })),
+            });
+          }
+          if (page === "2") return json({ total_count: 101, jobs: [apiJob({ id: 101, name: "job-100" })] });
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      const runs = await createGitHubClient({ auth: anonymous, fetch: github.fetch })
+        .fetchWorkflowRuns(repo, { runs: 1 });
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.jobs).toHaveLength(101);
+      expect(runs[0]?.jobs.at(-1)?.id).toBe(101);
+      expect(github.requests.map(request => request.url.pathname + request.url.search)).toEqual([
+        "/repos/octo-org/octo-repo/actions/runs?status=completed&per_page=1&page=1",
+        "/repos/octo-org/octo-repo/actions/runs/500/jobs?per_page=100",
+        "/repos/octo-org/octo-repo/actions/runs/500/jobs?per_page=100&page=2",
+      ]);
+    });
+
     it("rejects a non-positive run count", async () => {
       const client = createGitHubClient({ auth: anonymous, fetch: fakeGitHub(() => json({})).fetch });
       await expect(client.fetchWorkflowRuns(repo, { runs: 0 })).rejects.toBeInstanceOf(RangeError);
@@ -448,20 +552,54 @@ describe("createGitHubClient", () => {
       ]);
     });
 
-    it("adds the root listing when the tree is truncated", async () => {
-      const github = fakeGitHub(url => url.pathname.endsWith("/contents")
-        ? json([
-          { path: "go.mod", type: "file" },
-          { path: "package.json", type: "file" },
-          { path: "src", type: "dir" },
-          { path: "link", type: "symlink" },
-        ])
-        : tree(true));
+    it("adds the root and workflow listings when the tree is truncated", async () => {
+      const github = fakeGitHub(url => {
+        if (url.pathname.endsWith("/contents")) {
+          return json([
+            { path: "go.mod", type: "file" },
+            { path: "package.json", type: "file" },
+            { path: "src", type: "dir" },
+            { path: "link", type: "symlink" },
+          ]);
+        }
+        if (url.pathname.endsWith("/contents/.github/workflows")) {
+          return json([
+            { path: ".github/workflows/ci.yml", type: "file" },
+            { path: ".github/workflows/deploy.yaml", type: "file" },
+            { path: ".github/workflows/nested", type: "dir" },
+          ]);
+        }
+        return tree(true);
+      });
       const files = await createGitHubClient({ auth: anonymous, fetch: github.fetch }).listRepoFiles(repo, "release/1.x");
-      expect([...files].sort()).toEqual(["docs/index.md", "go.mod", "link", "package.json", "pnpm-lock.yaml"]);
+      expect([...files].sort()).toEqual([
+        ".github/workflows/ci.yml",
+        ".github/workflows/deploy.yaml",
+        "docs/index.md",
+        "go.mod",
+        "link",
+        "package.json",
+        "pnpm-lock.yaml",
+      ]);
       expect(github.requests.map(request => request.url.pathname + request.url.search)).toEqual([
         "/repos/octo-org/octo-repo/git/trees/release%2F1.x?recursive=1",
         "/repos/octo-org/octo-repo/contents?ref=release%2F1.x",
+        "/repos/octo-org/octo-repo/contents/.github/workflows?ref=release%2F1.x",
+      ]);
+    });
+
+    it("ignores a missing .github/workflows directory on a truncated tree", async () => {
+      const github = fakeGitHub(url => {
+        if (url.pathname.endsWith("/contents")) return json([{ path: "package.json", type: "file" }]);
+        if (url.pathname.endsWith("/contents/.github/workflows")) return new Response("{}", { status: 404 });
+        return tree(true);
+      });
+      const files = await createGitHubClient({ auth: anonymous, fetch: github.fetch }).listRepoFiles(repo, "main");
+      expect([...files].sort()).toEqual(["docs/index.md", "package.json", "pnpm-lock.yaml"]);
+      expect(github.requests.map(request => request.url.pathname + request.url.search)).toEqual([
+        "/repos/octo-org/octo-repo/git/trees/main?recursive=1",
+        "/repos/octo-org/octo-repo/contents?ref=main",
+        "/repos/octo-org/octo-repo/contents/.github/workflows?ref=main",
       ]);
     });
   });
