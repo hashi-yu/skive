@@ -122,9 +122,35 @@ const API: RepoFixture = {
   runs: [],
 };
 
+/** One push-triggered workflow whose only findings are advisory: shallow checkout and paths-ignore. */
+const ADVISORY_ONLY = `name: Lint
+on:
+  push:
+    branches: [main]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: echo hi
+`;
+
+const ADVISORY_FIXTURE: RepoFixture = {
+  kind: "repo",
+  files: {
+    "README.md": "# lint\n",
+    ".github/workflows/lint.yml": ADVISORY_ONLY,
+  },
+  runs: [],
+};
+
 const FIXTURES: Readonly<Record<string, RepoFixture>> = {
   "acme/web": WEB,
   "acme/api": API,
+  "acme/lint": ADVISORY_FIXTURE,
   "acme/gone": { kind: "status", status: 404 },
   "acme/flaky": { kind: "status", status: 500 },
 };
@@ -201,7 +227,10 @@ function fakeGitHub(options: { readonly delayMs?: (repo: string) => number } = {
 const auth: GitHubAuth = { kind: "token", source: "env", token: "test-token" };
 const slugs = (...repos: string[]) => repos.map(parseRepoSlug);
 
-async function cli(argv: readonly string[], github = fakeGitHub()) {
+async function cli(
+  argv: readonly string[],
+  github: { readonly fetch: typeof globalThis.fetch; readonly requests: readonly string[] } = fakeGitHub(),
+) {
   let stdout = "";
   let stderr = "";
   const code = await runCli(argv, {
@@ -327,6 +356,82 @@ describe("runBenchmark", () => {
   ])("rejects %j", async (options, message) => {
     await expect(runBenchmark({ repos: slugs("acme/web"), auth, fetch: fakeGitHub().fetch, ...options }))
       .rejects.toThrow(message);
+  });
+});
+
+describe("remote CLI", () => {
+  it("recommends --apply-unsafe when a remote repository has only advisory findings", async () => {
+    const result = await cli(["acme/lint"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Preview the edits with --diff. Run `skive --apply-unsafe` in a clone of acme/lint to write them.");
+    expect(result.stdout).not.toContain("Run `skive --apply`");
+
+    const diff = await cli(["acme/lint", "--diff"]);
+    expect(diff.code).toBe(0);
+    expect(diff.stdout).toContain("\n\nRun `skive --apply-unsafe` in a clone of acme/lint to write them.");
+    expect(diff.stdout).not.toContain("Preview the edits with --diff.");
+  });
+
+  it("mentions --apply-unsafe alongside --apply for remote repositories with safe and advisory findings", async () => {
+    const result = await cli(["acme/web"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(
+      "Run `skive --apply` in a clone of acme/web to write them, or `skive --apply-unsafe` to include advisory edits.");
+  });
+
+  it("normalizes owner/repo.git in single-repository and benchmark arguments", async () => {
+    const single = await cli(["acme/web.git", "--format", "json"]);
+    expect(single.code).toBe(0);
+    expect(JSON.parse(single.stdout)).toMatchObject({ repo: "acme/web" });
+    expect(single.requests).toEqual([...WEB_REQUESTS].sort());
+
+    const benchmark = await cli([
+      "benchmark", "acme/web", "acme/web.git", "ACME/WEB.GIT", "https://github.com/acme/web.git", "--format", "json",
+    ]);
+    expect(benchmark.code).toBe(0);
+    expect(JSON.parse(benchmark.stdout)).toMatchObject({ results: [{ kind: "ok", repo: "acme/web" }] });
+    expect(benchmark.requests).toEqual([...WEB_REQUESTS].sort());
+  });
+
+  it("stops fetching workflow files after a failure and waits for in-flight fetches", async () => {
+    const paths = Array.from({ length: 8 }, (_, index) => `.github/workflows/w${index}.yml`);
+    let started = 0;
+    const pending: Array<() => void> = [];
+    const fetch: typeof globalThis.fetch = async input => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const route = url.pathname + url.search;
+      if (route === "/repos/acme/many") return json({ default_branch: "main" });
+      if (route === "/repos/acme/many/git/trees/main?recursive=1") {
+        return json({ truncated: false, tree: paths.map(path => ({ path, type: "blob" })) });
+      }
+      if (url.pathname === "/repos/acme/many/actions/runs") return json({ workflow_runs: [] });
+      if (url.pathname.startsWith("/repos/acme/many/contents/.github/workflows/")) {
+        started++;
+        if (url.pathname.endsWith("/w0.yml")) return json({ message: "boom" }, 500);
+        return await new Promise<Response>(resolve => {
+          pending.push(() => resolve(json({
+            type: "file", encoding: "base64", content: Buffer.from("on: push\njobs: {}\n").toString("base64"),
+          })));
+        });
+      }
+      return json({ message: "Not Found" }, 404);
+    };
+    let done = false;
+    const run = cli(["acme/many"], { fetch, requests: [] }).then(result => {
+      done = true;
+      return result;
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(done).toBe(false);
+    expect(started).toBe(5);
+    expect(pending).toHaveLength(4);
+    for (const release of pending.splice(0)) release();
+    const result = await run;
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("failed with HTTP 500");
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(started).toBe(5);
+    expect(done).toBe(true);
   });
 });
 

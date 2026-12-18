@@ -41,10 +41,28 @@ function byCreation(a: WorkflowRun, b: WorkflowRun) {
   return a.createdAtMs - b.createdAtMs || a.id - b.id;
 }
 
+const RUNNER_OS_RANK: Readonly<Record<RunnerOs, number>> = { linux: 0, windows: 1, macos: 2 };
+
+/** Most common OS in a job's samples; ties go to the most expensive OS (macos > windows > linux). */
+function representativeRunnerOs(samples: readonly { readonly runnerOs: RunnerOs }[]): RunnerOs {
+  const counts = new Map<RunnerOs, number>();
+  for (const sample of samples) counts.set(sample.runnerOs, (counts.get(sample.runnerOs) ?? 0) + 1);
+  let best: RunnerOs | undefined;
+  let bestCount = -1;
+  for (const [os, count] of counts) {
+    if (count > bestCount || (count === bestCount && best !== undefined && RUNNER_OS_RANK[os] > RUNNER_OS_RANK[best])) {
+      best = os;
+      bestCount = count;
+    }
+  }
+  return best ?? "linux";
+}
+
 function stepMetrics(runs: readonly WorkflowRun[]): StepMetrics[] {
   const samples = runs.flatMap(run => run.jobs.flatMap(job => job.steps.map(step => ({
     jobName: job.name,
     stepName: step.name,
+    runnerOs: job.runnerOs,
     durationMs: Math.max(0, step.completedAtMs - step.startedAtMs),
   }))));
   return [...groupBy(samples, sample => JSON.stringify([sample.jobName, sample.stepName])).values()]
@@ -53,6 +71,7 @@ function stepMetrics(runs: readonly WorkflowRun[]): StepMetrics[] {
       return {
         jobName: group[0].jobName,
         stepName: group[0].stepName,
+        runnerOs: representativeRunnerOs(group),
         sampleCount: durations.length,
         p50Ms: percentile(durations, 50),
         p95Ms: percentile(durations, 95),
@@ -88,7 +107,8 @@ function postSupersedeMs(jobs: readonly JobRun[], supersededAtMs: number): [Runn
  * `ordered` must be sorted by creation time.
  */
 function supersededWaste(ordered: readonly WorkflowRun[], pricing: RunnerPricing): Savings {
-  const prRuns = ordered.filter(run => PR_EVENTS.has(run.event));
+  const prRuns = ordered.filter(run => PR_EVENTS.has(run.event)
+    && !(run.prNumber === undefined && run.headBranch === ""));
   const groups = groupBy(prRuns, run =>
     run.prNumber !== undefined ? "pr:" + run.prNumber : "branch:" + run.headBranch);
   let minutes = 0;
@@ -117,6 +137,7 @@ function profileWorkflow(ordered: NonEmpty<WorkflowRun>, pricing: RunnerPricing)
     workflowId: latest.workflowId,
     path: latest.path,
     runCount: ordered.length,
+    prRunCount: ordered.filter(run => PR_EVENTS.has(run.event)).length,
     observedSpanDays,
     queueMs: percentile(ordered.map(run => Math.max(0, run.startedAtMs - run.createdAtMs)), 50),
     executionMs: percentile(ordered.map(run => Math.max(0, run.completedAtMs - run.startedAtMs)), 50),
@@ -136,6 +157,6 @@ export function profileWorkflowRuns(
   const ordered = [...runs].sort(byCreation);
   const workflows = [...groupBy(ordered, run => run.workflowId).values()]
     .map(group => profileWorkflow(group, pricing))
-    .sort((a, b) => compareText(a.path, b.path) || a.workflowId - b.workflowId);
+    .sort((a, b) => compareText(a.path, b.path) || b.workflowId - a.workflowId);
   return { repo, pricing, workflows };
 }

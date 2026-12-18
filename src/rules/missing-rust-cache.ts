@@ -3,7 +3,7 @@ import {
 } from "./types.js";
 
 const id = parseRuleId("missing-rust-cache");
-const CARGO = /\bcargo\b/;
+const CARGO = /^cargo(?:\s|$)/;
 // Each of these already caches cargo state, or lets the user turn caching off explicitly.
 const CACHING_ACTIONS = new Set([
   "swatinem/rust-cache", "actions/cache", "taiki-e/cache-cargo-install-action", "mozilla-actions/sccache-action",

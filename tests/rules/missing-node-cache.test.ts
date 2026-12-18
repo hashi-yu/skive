@@ -195,3 +195,16 @@ describe("estimateStepCacheSavings", () => {
     expect(estimateStepCacheSavings(live(steps), "test", /Cache/, 0.5, "basis")).toEqual({ kind: "offline-unmeasured" });
   });
 });
+
+it("prices each matrix leg by its measured OS and falls back for older samples", () => {
+  const step = { stepName: "Install", jobName: "build (macos)", sampleCount: 10, p50Ms: 60_000, p95Ms: 90_000 };
+  const telemetry = live([
+    { ...step, runnerOs: "macos" },
+    { ...step, runnerOs: "linux", jobName: "build (linux)", p50Ms: 120_000 },
+    { ...step, jobName: "build (windows)" },
+  ], 10, 30);
+  const rates = DEFAULT_RUNNER_PRICING;
+  const usd = 5 * (rates.macos.usdPerMinute + 2 * rates.linux.usdPerMinute + rates.windows.usdPerMinute);
+  expect(estimateStepCacheSavings(telemetry, "build", /^Install$/, 0.5, "cache", "windows"))
+    .toMatchObject({ monthly: { minutes: 20, usd: expect.closeTo(usd, 8) } });
+});

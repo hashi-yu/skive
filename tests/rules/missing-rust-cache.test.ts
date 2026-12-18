@@ -130,3 +130,18 @@ describe("actionRepo", () => {
     expect(actionRepo(uses)).toBe(expected);
   });
 });
+
+it.each([
+  "echo cargo", "echo ok # cargo test", "echo 'a; cargo test'", 'echo "a | cargo test"',
+  "cat <<END\ncargo build\nEND", "cat <<-'END'\n\tcargo test\n\tEND", "cargo-helper test",
+])("ignores cargo outside command position in %j", script => {
+  expect(run(workflow("      - run: " + JSON.stringify(script) + "\n")).findings).toEqual([]);
+});
+
+it.each([
+  "echo ok; cargo test", "true && cargo build", "false || cargo test", "fmt | cargo run",
+  "echo $(cargo test)", "echo `cargo test`", "FOO=bar cargo test", "env X=y cargo test",
+  "sudo cargo test", "time cargo test", "exec cargo test", "cat <<END\nhello\nEND\ncargo test",
+])("detects executable cargo commands in %j", script => {
+  expect(run(workflow("      - run: " + JSON.stringify(script) + "\n")).findings).toHaveLength(1);
+});

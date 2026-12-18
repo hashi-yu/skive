@@ -162,6 +162,14 @@ describe("superseded PR waste", () => {
     expect(workflow.supersededWaste).toEqual({ minutes: 0, usd: 0 });
   });
 
+  it("ignores PR runs that have neither a PR number nor a head branch", () => {
+    const workflow = only([
+      run({ created: 0, completed: 20, event: "pull_request", branch: "", jobs: [job({ start: 1, end: 20 })] }),
+      run({ created: 5, completed: 15, event: "pull_request", branch: "", jobs: [job({ start: 6, end: 15 })] }),
+    ]);
+    expect(workflow.supersededWaste).toEqual({ minutes: 0, usd: 0 });
+  });
+
   it("counts pull_request_target runs", () => {
     const workflow = only([
       run({ created: 0, completed: 10, event: "pull_request_target", pr: 3 }),
@@ -326,10 +334,39 @@ describe("workflow timing", () => {
       ],
     }));
     expect(only(runs).steps).toEqual([
-      { jobName: "build", stepName: "install", sampleCount: 4, p50Ms: 25_000, p95Ms: expect.closeTo(38_500, 6) },
-      { jobName: "build", stepName: "test", sampleCount: 4, p50Ms: 35_000, p95Ms: 35_000 },
-      { jobName: "lint", stepName: "install", sampleCount: 4, p50Ms: 5_000, p95Ms: 5_000 },
+      { jobName: "build", stepName: "install", runnerOs: "linux", sampleCount: 4, p50Ms: 25_000, p95Ms: expect.closeTo(38_500, 6) },
+      { jobName: "build", stepName: "test", runnerOs: "linux", sampleCount: 4, p50Ms: 35_000, p95Ms: 35_000 },
+      { jobName: "lint", stepName: "install", runnerOs: "linux", sampleCount: 4, p50Ms: 5_000, p95Ms: 5_000 },
     ]);
+  });
+
+  it("records the runner OS on each step metric", () => {
+    const runs = [run({
+      created: 0, completed: 10, event: "push", jobs: [
+        job({
+          name: "build (ubuntu-latest)", os: "linux", start: 0, end: 10,
+          steps: [step("install", 0, 10)],
+        }),
+        job({
+          name: "build (macos-latest)", os: "macos", start: 0, end: 10,
+          steps: [step("install", 0, 20)],
+        }),
+      ],
+    })];
+    expect(only(runs).steps.map(({ jobName, stepName, runnerOs }) => [jobName, stepName, runnerOs])).toEqual([
+      ["build (macos-latest)", "install", "macos"],
+      ["build (ubuntu-latest)", "install", "linux"],
+    ]);
+  });
+
+  it("reports the PR run count on each workflow profile", () => {
+    const workflow = only([
+      run({ created: 0, completed: 5, event: "pull_request", pr: 1 }),
+      run({ created: 1, completed: 6, event: "pull_request_target", pr: 2 }),
+      run({ created: 2, completed: 7, event: "push", branch: "main" }),
+    ]);
+    expect(workflow.runCount).toBe(3);
+    expect(workflow.prRunCount).toBe(2);
   });
 
   it("orders workflows by path and names each by its latest run", () => {
@@ -341,6 +378,14 @@ describe("workflow timing", () => {
     ]);
     expect(workflows.map(workflow => [workflow.workflowId, workflow.path, workflow.runCount]))
       .toEqual([[1, renamed, 2], [2, lint, 1]]);
+  });
+
+  it("orders workflows with the same path by newest workflow ID first", () => {
+    const { workflows } = profileWorkflowRuns(repo, [
+      run({ created: 0, completed: 5, workflowId: 1, path: ci, event: "push" }),
+      run({ created: 10, completed: 15, workflowId: 2, path: ci, event: "push" }),
+    ]);
+    expect(workflows.map(workflow => [workflow.workflowId, workflow.path])).toEqual([[2, ci], [1, ci]]);
   });
 });
 

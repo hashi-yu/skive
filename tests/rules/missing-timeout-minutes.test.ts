@@ -97,3 +97,10 @@ describe("missing-timeout-minutes", () => {
     expect(run(raw, telemetry).findings[0]?.ops).toEqual(run(raw).findings[0]?.ops);
   });
 });
+
+it("requires 50% headroom for the capped timeout", () => {
+  expect(run(raw, live(120 * 60_000)).findings[0]?.ops[0]).toMatchObject({ value: 180 });
+  for (const ms of [120 * 60_000 + 1, 180 * 60_000, 200 * 60_000]) {
+    expect(run(raw, live(ms)).findings).toEqual([]);
+  }
+});

@@ -429,3 +429,14 @@ describe("adjacent edits", () => {
     skipped(result.raw, batch, "already-present");
   });
 });
+
+it.each(["\n", "\r\n"])("keeps a leading BOM outside YAML indentation with %j", newline => {
+  const source = "on:\n  push:\n  pull_request:\njobs:\n  build:\n    steps:\n      - uses: actions/setup-node@v4\n"
+    .replaceAll("\n", newline);
+  const ops = [top, filters, timeout, set];
+  const patched = applyPatchOps("\uFEFF" + source, ops);
+  expect(patched.appliedOps).toHaveLength(4);
+  expect(patched.raw).toBe("\uFEFF" + applyPatchOps(source, ops).raw);
+  expect(parseWorkflow(path, patched.raw).jobs[0]?.timeoutMinutes).toBe(20);
+  expect(applyPatchOps(patched.raw, ops).raw).toBe(patched.raw);
+});
