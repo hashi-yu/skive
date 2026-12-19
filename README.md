@@ -8,6 +8,41 @@ It reads completed runs to measure step P50 and P95 durations, queue versus exec
 
 Requires Node.js 20 or later.
 
+## Example output
+
+Trimmed output from `npx skive caddyserver/caddy --runs 20 --diff`:
+
+```text
+skive · caddyserver/caddy · 5 workflows · 20 runs
+Potential savings: 10.9 min/mo (~$0.09/mo) across 6 findings
+
+Workflow                               Runs  Queue P50  Exec P50  Superseded PR waste
+.github/workflows/ci.yml                  3       3.0s    7m 04s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+.github/workflows/cross-build.yml         4       6.0s    1m 05s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+.github/workflows/lint.yml                3       3.0s    3m 01s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+
+Slowest steps · .github/workflows/ci.yml  (█ P50  ░ P95)
+ test (linux, 1.27) › Pre Harden the runner (Aud…  ░░░░░░░░░░░░░░░░░░░░░░░░    5.0s  5m 40s  ×3
+ test (windows, 1.27) › Run tests                  █████████████████░░       3m 59s  4m 28s  ×3
+ test (mac, 1.27) › Run tests                      ██████████████░░          3m 19s  3m 42s  ×3
+ test (linux, 1.27) › Run tests                    ██████████████            3m 13s  3m 14s  ×3
+```
+
+```diff
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -11,6 +11,9 @@
+     branches:
+       - master
+       - 2.*
++concurrency:
++  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
++  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+ 
+ env:
+   GOFLAGS: '-tags=nobadger,nomysql,nopgx'
+```
+
 ## Quick start
 
 ```bash
@@ -75,11 +110,11 @@ skive edits only the lines each rule targets. Comments, quoting, and indentation
 
 | Rule | Tier | Detects and patches |
 | :--- | :--- | :--- |
-| `missing-concurrency-cancel` | `safe` | Workflow triggered by `pull_request` or `pull_request_target` with no top-level `concurrency` group. Adds a group that cancels runs superseded by a newer push to the same pull request. When the workflow also has other triggers, scopes the group to pull request events so push, tag, and release runs are not cancelled. Skips workflows that also run on `pull_request_review`, `pull_request_review_comment`, or `workflow_call`. |
+| `missing-concurrency-cancel` | `safe` | Workflow triggered by `pull_request` or `pull_request_target` on `synchronize` (default or explicit `types`) with no top-level `concurrency` group. Adds a group that cancels runs superseded by a newer push to the same pull request. When the workflow also has other triggers, scopes the group to pull request events so push, tag, and release runs are not cancelled. Skips workflows that also run on `pull_request_review`, `pull_request_review_comment`, or `workflow_call`. |
 | `missing-node-cache` | `safe` | `actions/setup-node` with no `cache` input when a later step installs dependencies and the job has one committed lockfile (`pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`, or `npm-shrinkwrap.json`). Sets `cache` to `pnpm`, `yarn`, or `npm`. For pnpm, the job must set up pnpm before `setup-node`. |
-| `missing-python-cache` | `safe` | `actions/setup-python` with no `cache` input when `pyproject.toml`, `requirements*.txt`, `Pipfile.lock`, or `poetry.lock` is committed (for Poetry, only when an earlier step installs Poetry). Also checks `astral-sh/setup-uv` before v6 with no `enable-cache` input when a later step runs `uv`. Skips `setup-uv@v6` and later because they cache by default. |
-| `missing-rust-cache` | `safe` | Job that runs `cargo` with no `Swatinem/rust-cache`, `actions/cache`, or other cargo cache action. Inserts `Swatinem/rust-cache@v2` before the first `cargo` step. |
-| `missing-go-cache` | `safe` | `actions/setup-go` before v4 with no `cache` input when `go.mod` and `go.sum` are committed. Sets `cache: true`. Skips `setup-go@v4` and later because they cache by default. |
+| `missing-python-cache` | `safe` | `actions/setup-python` with no `cache` input when a later step installs packages with pip, Pipenv, or Poetry and the matching project file (`pyproject.toml`, `requirements*.txt`, `Pipfile.lock`, or `poetry.lock`) is committed (for Poetry, only when an earlier step installs Poetry). Also checks `astral-sh/setup-uv` tagged before v6 with no `enable-cache` input when a later step runs `uv`. Skips `setup-uv@v6` and later, and skips SHA-pinned refs. |
+| `missing-rust-cache` | `safe` | Job that runs a compiling `cargo` command (`build`, `test`, `check`, `clippy`, `doc`, `bench`, `run`, `nextest`, and similar) with no `Swatinem/rust-cache`, `actions/cache`, or other cargo cache action. Inserts `Swatinem/rust-cache@v2` before the first matching `cargo` step. |
+| `missing-go-cache` | `safe` | `actions/setup-go` tagged before v4 with no `cache` input when `go.mod` and `go.sum` are committed. Sets `cache: true`. Skips `setup-go@v4` and later, and skips SHA-pinned refs. |
 | `npm-install-to-ci` | `safe` | Bare `npm install` in a `run` step when `package.json` and `package-lock.json` exist in that step's working directory. Replaces `npm install` with `npm ci`. Skips steps that install named packages or change directories, and skips jobs that cache `node_modules`. |
 | `missing-timeout-minutes` | `safe` | Job with no `timeout-minutes` limit, which GitHub defaults to 360 minutes. Sets 30 minutes, or three times the measured P50 run time (up to 180 minutes) for workflows longer than 10 minutes. Skips jobs that call reusable workflows. |
 | `redundant-full-checkout` | `advisory` | `actions/checkout` with `fetch-depth: 0`. Removes `fetch-depth: 0` so checkout performs a shallow clone. Skips workflows and jobs named after release, publish, deploy, changelog, tag, or version. Also skips workflows triggered by `release` and jobs that read git history (`git describe`, `git log`, semantic-release, changesets, or Codecov). |

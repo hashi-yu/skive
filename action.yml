@@ -1,5 +1,8 @@
 name: skive
 description: Flag GitHub Actions workflow regressions in pull requests and post ready-to-apply YAML speedups.
+branding:
+  icon: zap
+  color: orange
 inputs:
   github-token:
     description: >-

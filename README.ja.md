@@ -8,6 +8,41 @@ skive は GitHub Actions の実行履歴を計測し、CI の高速化とコス�
 
 動作には Node.js 20 以上が必要です。
 
+## 出力例
+
+`npx skive caddyserver/caddy --runs 20 --diff` の出力抜粋です。
+
+```text
+skive · caddyserver/caddy · 5 workflows · 20 runs
+Potential savings: 10.9 min/mo (~$0.09/mo) across 6 findings
+
+Workflow                               Runs  Queue P50  Exec P50  Superseded PR waste
+.github/workflows/ci.yml                  3       3.0s    7m 04s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+.github/workflows/cross-build.yml         4       6.0s    1m 05s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+.github/workflows/lint.yml                3       3.0s    3m 01s  0.0 min ($0.00) → 0.0 min/mo ($0.00/mo)
+
+Slowest steps · .github/workflows/ci.yml  (█ P50  ░ P95)
+ test (linux, 1.27) › Pre Harden the runner (Aud…  ░░░░░░░░░░░░░░░░░░░░░░░░    5.0s  5m 40s  ×3
+ test (windows, 1.27) › Run tests                  █████████████████░░       3m 59s  4m 28s  ×3
+ test (mac, 1.27) › Run tests                      ██████████████░░          3m 19s  3m 42s  ×3
+ test (linux, 1.27) › Run tests                    ██████████████            3m 13s  3m 14s  ×3
+```
+
+```diff
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -11,6 +11,9 @@
+     branches:
+       - master
+       - 2.*
++concurrency:
++  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
++  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+ 
+ env:
+   GOFLAGS: '-tags=nobadger,nomysql,nopgx'
+```
+
 ## 使い方
 
 ```bash
@@ -75,11 +110,11 @@ skive は変更が必要な行だけを書き換えます。コメント、ク�
 
 | ルール | 区分 | 検出条件とパッチ内容 |
 | :--- | :--- | :--- |
-| `missing-concurrency-cancel` | `safe` | `pull_request` または `pull_request_target` で動き、トップレベルに `concurrency` がないワークフロー。同じプルリクエストへの新しいプッシュで古い実行をキャンセルする設定を足します。他のトリガーもある場合はプルリクエストだけに絞るため、push、tag、release の実行は止まりません。`pull_request_review`、`pull_request_review_comment`、`workflow_call` を含むワークフローは対象外です。 |
+| `missing-concurrency-cancel` | `safe` | `synchronize` で発火する `pull_request` または `pull_request_target` で動き（`types` 省略時または明示指定）、トップレベルに `concurrency` がないワークフロー。同じプルリクエストへの新しいプッシュで古い実行をキャンセルする設定を足します。他のトリガーもある場合はプルリクエストだけに絞るため、push、tag、release の実行は止まりません。`pull_request_review`、`pull_request_review_comment`、`workflow_call` を含むワークフローは対象外です。 |
 | `missing-node-cache` | `safe` | 後続ステップで依存パッケージを入れ、コミット済みのロックファイル（`pnpm-lock.yaml`、`yarn.lock`、`package-lock.json`、`npm-shrinkwrap.json`）が 1 種類だけあるジョブで、`cache` 未指定の `actions/setup-node`。`cache: pnpm`、`yarn`、`npm` のいずれかを設定します。pnpm の場合は `setup-node` より前に pnpm のセットアップが必要です。 |
-| `missing-python-cache` | `safe` | `pyproject.toml`、`requirements*.txt`、`Pipfile.lock`、`poetry.lock` があり `cache` 未指定の `actions/setup-python`（Poetry は先行ステップで入れている場合のみ）、または後続で `uv` を実行し `enable-cache` 未指定の v6 未満の `astral-sh/setup-uv`。`setup-uv@v6` 以降は既定でキャッシュされるため対象外です。 |
-| `missing-rust-cache` | `safe` | `Swatinem/rust-cache`、`actions/cache`、その他の cargo キャッシュアクションなしで `cargo` を実行するジョブ。最初の `cargo` ステップの前に `Swatinem/rust-cache@v2` を挿入します。 |
-| `missing-go-cache` | `safe` | `go.mod` と `go.sum` があり `cache` 未指定の v4 未満の `actions/setup-go`。`cache: true` を設定します。`setup-go@v4` 以降は既定でキャッシュされるため対象外です。 |
+| `missing-python-cache` | `safe` | 後続ステップで pip・Pipenv・Poetry のインストールを実行し、対応ファイル（`pyproject.toml`、`requirements*.txt`、`Pipfile.lock`、`poetry.lock`）があるジョブで `cache` 未指定の `actions/setup-python`（Poetry は先行ステップで入れている場合のみ）、または後続で `uv` を実行し `enable-cache` 未指定の v6 未満タグの `astral-sh/setup-uv`。`setup-uv@v6` 以降と SHA 固定 ref は対象外です。 |
+| `missing-rust-cache` | `safe` | `Swatinem/rust-cache`、`actions/cache`、その他の cargo キャッシュアクションなしでビルド系の `cargo` コマンド（`build`、`test`、`check`、`clippy`、`doc`、`bench`、`run`、`nextest` など）を実行するジョブ。最初の該当ステップの前に `Swatinem/rust-cache@v2` を挿入します。 |
+| `missing-go-cache` | `safe` | `go.mod` と `go.sum` があり `cache` 未指定の v4 未満タグの `actions/setup-go`。`cache: true` を設定します。`setup-go@v4` 以降と SHA 固定 ref は対象外です。 |
 | `npm-install-to-ci` | `safe` | 作業ディレクトリに `package.json` と `package-lock.json` がある `run` ステップ内の引数なし `npm install`。`npm ci` へ書き換えます。パッケージ名を指定した実行、ディレクトリ移動を伴うステップ、`node_modules` をキャッシュするジョブは対象外です。 |
 | `missing-timeout-minutes` | `safe` | `timeout-minutes` が未指定のジョブ（未指定時は GitHub の上限 360 分）。30 分を設定します。実行時間が 10 分を超えるワークフローには、計測した P50 実行時間の 3 倍（上限 180 分）を設定します。再利用可能ワークフローを呼び出すジョブは対象外です。 |
 | `redundant-full-checkout` | `advisory` | `fetch-depth: 0` を付けた `actions/checkout`。シャロークローンにするため該当行を削除します。ワークフロー名やジョブ名に release、publish、deploy、changelog、tag、version を含むもの、`release` トリガーのワークフロー、`git describe`・`git log`・semantic-release・changesets・Codecov など履歴を使うジョブは対象外です。 |
