@@ -79,6 +79,16 @@ describe("percentile", () => {
     expect(percentile([], 95)).toBe(0);
   });
 
+  it("ignores 0-job runs when computing queue and execution P50", () => {
+    const workflow = only([
+      run({ created: 0, started: 1, completed: 11, jobs: [job({ start: 1, end: 11 })] }),
+      run({ created: 20, started: 20, completed: 20, jobs: [] }),
+      run({ created: 30, started: 30, completed: 30, jobs: [] }),
+    ]);
+    expect(workflow.queueMs).toBe(1 * MINUTE);
+    expect(workflow.executionMs).toBe(10 * MINUTE);
+  });
+
   it("interpolates linearly between closest ranks", () => {
     const values = [40, 10, 30, 20];
     expect(percentile(values, 0)).toBe(10);

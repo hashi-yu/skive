@@ -67,11 +67,20 @@ describe("missing-python-cache", () => {
   });
 
   it.each([
-    [["pyproject.toml"], "pip"],
-    [["requirements-dev.txt", "pyproject.toml"], "pip"],
-    [["Pipfile", "Pipfile.lock"], "pipenv"],
-  ])("detects %j as %s", (files, manager) => {
-    expect(run(workflow(setupPython), files).findings[0]?.ops[0]).toMatchObject({ key: "cache", value: manager });
+    [["pyproject.toml"], "pip", "      - run: pip install -e .\n"],
+    [["pyproject.toml"], "pip", "      - run: python -m pip install -e .\n"],
+    [["requirements-dev.txt", "pyproject.toml"], "pip", "      - run: pip3 install -r requirements-dev.txt\n"],
+    [["Pipfile", "Pipfile.lock"], "pipenv", "      - run: pipenv install --dev\n"],
+  ])("detects %j as %s", (files, manager, steps) => {
+    expect(run(workflow(setupPython, steps), files).findings[0]?.ops[0]).toMatchObject({ key: "cache", value: manager });
+  });
+
+  it("skips setup-python when no later step installs with the matched manager", () => {
+    const uvWorkflow = workflow(setupPython, "      - uses: astral-sh/setup-uv@v7\n      - run: uv sync --locked\n");
+    expect(run(uvWorkflow, ["pyproject.toml", "uv.lock"]).findings).toEqual([]);
+    expect(run(workflow(setupPython, "      - run: uv pip install -r requirements.txt\n"), ["requirements.txt"]).findings).toEqual([]);
+    expect(run(workflow(setupPython, "      - run: pytest\n"), ["pyproject.toml"]).findings).toEqual([]);
+    expect(run(workflow(setupPython, "      - run: pytest\n"), ["Pipfile", "Pipfile.lock"]).findings).toEqual([]);
   });
 
   it("skips pip when setup-python's default globs would match nothing", () => {
@@ -85,8 +94,9 @@ describe("missing-python-cache", () => {
     expect(run(workflow(setupPython, "      - run: poetry install\n"), files).findings).toEqual([]);
     const pipx = workflow("      - run: pipx install poetry\n" + setupPython, "      - run: poetry install\n");
     expect(run(pipx, files).findings[0]?.ops[0]).toMatchObject({ key: "cache", value: "poetry" });
-    const action = workflow("      - uses: snok/install-poetry@v1\n" + setupPython);
+    const action = workflow("      - uses: snok/install-poetry@v1\n" + setupPython, "      - run: poetry install\n");
     expect(run(action, files).findings[0]?.ops[0]).toMatchObject({ value: "poetry" });
+    expect(run(workflow("      - uses: snok/install-poetry@v1\n" + setupPython, "      - run: pytest\n"), files).findings).toEqual([]);
   });
 
   it("looks for project files in the working directory", () => {
@@ -146,7 +156,7 @@ describe("missing-python-cache", () => {
     expect(run(workflow(setup), ["uv.lock"]).findings).toEqual([]);
   });
 
-  it.each(["v1", "v5", "v5.4.0", "0c5e2b8115b80b4c7c5ddf6ffdd634974642d182", "main"])(
+  it.each(["v1", "v5", "v5.4.0"])(
     "detects setup-uv@%s, which does not cache by default",
     ref => {
       const raw = workflow(`      - uses: astral-sh/setup-uv@${ref}\n`, "      - run: uv sync\n");
@@ -154,10 +164,13 @@ describe("missing-python-cache", () => {
     },
   );
 
-  it.each(["v6", "v6.1.0", "v7", "V6"])("skips setup-uv@%s, which caches by default", ref => {
-    const raw = workflow(`      - uses: astral-sh/setup-uv@${ref}\n`, "      - run: uv sync\n");
-    expect(run(raw, ["uv.lock"]).findings).toEqual([]);
-  });
+  it.each(["v6", "v6.1.0", "v7", "V6", "0c5e2b8115b80b4c7c5ddf6ffdd634974642d182", "main"])(
+    "skips setup-uv@%s, which caches by default or cannot be proven pre-v6",
+    ref => {
+      const raw = workflow(`      - uses: astral-sh/setup-uv@${ref}\n`, "      - run: uv sync\n");
+      expect(run(raw, ["uv.lock"]).findings).toEqual([]);
+    },
+  );
 
   it("does not gate setup-python on the setup-uv version cutoff", () => {
     const raw = workflow("      - uses: actions/setup-python@v6\n");

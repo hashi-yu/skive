@@ -133,14 +133,15 @@ function profileWorkflow(ordered: NonEmpty<WorkflowRun>, pricing: RunnerPricing)
   const observedSpanDays = ordered.length >= 2 ? (latest.createdAtMs - first.createdAtMs) / DAY_MS : 0;
   const waste = supersededWaste(ordered, pricing);
   const monthly = 30 / Math.max(7, observedSpanDays);
+  const executed = ordered.filter(run => run.jobs.length > 0);
   return {
     workflowId: latest.workflowId,
     path: latest.path,
     runCount: ordered.length,
     prRunCount: ordered.filter(run => PR_EVENTS.has(run.event)).length,
     observedSpanDays,
-    queueMs: percentile(ordered.map(run => Math.max(0, run.startedAtMs - run.createdAtMs)), 50),
-    executionMs: percentile(ordered.map(run => Math.max(0, run.completedAtMs - run.startedAtMs)), 50),
+    queueMs: percentile(executed.map(run => Math.max(0, run.startedAtMs - run.createdAtMs)), 50),
+    executionMs: percentile(executed.map(run => Math.max(0, run.completedAtMs - run.startedAtMs)), 50),
     steps: stepMetrics(ordered),
     supersededWaste: waste,
     ...(ordered.length >= 2

@@ -100,12 +100,21 @@ describe("missing-concurrency-cancel", () => {
     ["reusable workflows that a caller could deadlock", workflow("\n  workflow_call:\n  pull_request:")],
     ["review-triggered workflows", workflow(" [pull_request, pull_request_review]")],
     ["review-comment-triggered workflows", workflow(" [pull_request, pull_request_review_comment]")],
+    ["pull_request triggers without synchronize", workflow("\n  pull_request:\n    types: [closed]")],
+    ["pull_request scalar type without synchronize", workflow("\n  pull_request:\n    types: labeled")],
+    ["pull_request_target triggers without synchronize", workflow("\n  pull_request_target:\n    types: [opened, reopened, labeled]")],
+    ["mixed PR triggers where one omits synchronize", workflow("\n  pull_request:\n    types: [opened, synchronize]\n  pull_request_target:\n    types: [labeled]")],
     ["existing top-level concurrency", "concurrency: ci\n" + workflow(" pull_request")],
     ["workflows without jobs", "name: CI\non: pull_request\njobs: {}\n"],
     ["jobs that all set concurrency", workflow(" pull_request",
       "  a:\n    concurrency: a\n    runs-on: ubuntu-latest\n  b:\n    concurrency: b\n    runs-on: ubuntu-latest\n")],
   ])("skips %s", (_, raw) => {
     expect(run(raw).findings).toEqual([]);
+  });
+
+  it("still applies when pull_request types include synchronize", () => {
+    const raw = workflow("\n  pull_request:\n    types: [opened, synchronize, labeled]");
+    expect(run(raw).findings).toHaveLength(1);
   });
 
   it("still applies when only some jobs set concurrency", () => {

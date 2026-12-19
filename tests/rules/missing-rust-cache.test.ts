@@ -80,9 +80,21 @@ describe("missing-rust-cache", () => {
   });
 
   it("ignores cargo mentioned only in comments", () => {
-    const raw = workflow("      - run: |\n          # cargo test runs elsewhere\n          make docs\n      - run: cargo fmt --check\n");
+    const raw = workflow("      - run: |\n          # cargo test runs elsewhere\n          make docs\n      - run: cargo clippy --all-targets\n");
     expect(run(raw).findings[0]?.ops[0]).toMatchObject({ anchor: { jobId: "test", stepIndex: 3 } });
     expect(run(workflow("      - run: |\n          # cargo build\n          make\n")).findings).toEqual([]);
+  });
+
+  it.each([
+    "cargo fmt --all --check",
+    "cargo hawk check",
+    "cargo spellcheck --code 1",
+    "cargo audit",
+    "cargo deny check",
+    "cargo metadata --format-version 1",
+    "cargo --version",
+  ])("skips non-compiling cargo command %j", script => {
+    expect(run(workflow(`      - run: ${script}\n`)).findings).toEqual([]);
   });
 
   it.each([
@@ -142,6 +154,7 @@ it.each([
   "echo ok; cargo test", "true && cargo build", "false || cargo test", "fmt | cargo run",
   "echo $(cargo test)", "echo `cargo test`", "FOO=bar cargo test", "env X=y cargo test",
   "sudo cargo test", "time cargo test", "exec cargo test", "cat <<END\nhello\nEND\ncargo test",
+  "cargo +nightly check --target x86_64-unknown-redox", "cargo nextest run",
 ])("detects executable cargo commands in %j", script => {
   expect(run(workflow("      - run: " + JSON.stringify(script) + "\n")).findings).toHaveLength(1);
 });

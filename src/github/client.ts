@@ -56,7 +56,6 @@ interface RunSummary {
   readonly conclusion: string | undefined;
   readonly createdAtMs: number;
   readonly runStartedAtMs: number;
-  readonly updatedAtMs: number;
 }
 
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -143,16 +142,19 @@ function headBranchOf(run: JsonObject, repo: RepoSlug) {
   return `${forkOwner}:${branch}`;
 }
 
+const NON_EXECUTED_CONCLUSIONS: ReadonlySet<string> = new Set(["action_required", "skipped", "stale"]);
+
 function parseRunSummary(run: JsonObject, repo: RepoSlug): RunSummary[] {
   const id = integerAt(run, "id");
   const workflowId = integerAt(run, "workflow_id");
   const path = run["path"];
   const event = stringAt(run, "event");
+  const conclusion = stringAt(run, "conclusion");
   const createdAtMs = timestampAt(run, "created_at");
-  const updatedAtMs = timestampAt(run, "updated_at");
   const [pullRequest] = objectsAt(run, "pull_requests");
   if (id === undefined || workflowId === undefined || !isWorkflowPath(path) || event === undefined
-    || createdAtMs === undefined || updatedAtMs === undefined || run["status"] !== "completed") return [];
+    || createdAtMs === undefined || run["status"] !== "completed"
+    || (conclusion !== undefined && NON_EXECUTED_CONCLUSIONS.has(conclusion))) return [];
   return [{
     id,
     workflowId,
@@ -160,14 +162,13 @@ function parseRunSummary(run: JsonObject, repo: RepoSlug): RunSummary[] {
     event,
     headBranch: headBranchOf(run, repo),
     prNumber: pullRequest === undefined ? undefined : integerAt(pullRequest, "number"),
-    conclusion: stringAt(run, "conclusion"),
+    conclusion,
     createdAtMs,
     runStartedAtMs: timestampAt(run, "run_started_at") ?? createdAtMs,
-    updatedAtMs,
   }];
 }
 
-/** Run timing comes from the jobs that ran: the run object has no completion time of its own. */
+/** Run timing comes from the jobs that ran; a 0-job run never executed on a runner and `updated_at` can be hours later. */
 function toWorkflowRun(summary: RunSummary, jobs: readonly JobRun[]): WorkflowRun {
   return {
     id: summary.id,
@@ -179,7 +180,7 @@ function toWorkflowRun(summary: RunSummary, jobs: readonly JobRun[]): WorkflowRu
     ...(summary.conclusion === undefined ? {} : { conclusion: summary.conclusion }),
     createdAtMs: summary.createdAtMs,
     startedAtMs: jobs.length ? Math.min(...jobs.map(job => job.startedAtMs)) : summary.runStartedAtMs,
-    completedAtMs: jobs.length ? Math.max(...jobs.map(job => job.completedAtMs)) : summary.updatedAtMs,
+    completedAtMs: jobs.length ? Math.max(...jobs.map(job => job.completedAtMs)) : summary.runStartedAtMs,
     jobs,
   };
 }

@@ -1,3 +1,4 @@
+import type { WorkflowTrigger } from "../types.js";
 import { parseRuleId, type Rule, type SavingsEstimate, type TelemetryContext } from "./types.js";
 
 const id = parseRuleId("missing-concurrency-cancel");
@@ -5,6 +6,10 @@ const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
 // Review events carry `pull_request.number` too, but cancelling or queueing them would change behavior.
 // A called workflow shares the caller's `github.workflow`, so its group could deadlock the caller.
 const UNSAFE_EVENTS = new Set(["pull_request_review", "pull_request_review_comment", "workflow_call"]);
+
+function runsOnPush(trigger: WorkflowTrigger) {
+  return trigger.types === undefined || trigger.types.includes("synchronize");
+}
 
 // `github.ref` is unique per pull request only for `pull_request` events.
 const PULL_REQUEST_ONLY = {
@@ -34,10 +39,11 @@ export const missingConcurrencyCancel: Rule = {
   tier: "safe",
   description: "Cancel superseded pull request runs with a top-level concurrency group",
   evaluate({ workflow, telemetry }) {
-    const events = workflow.triggers.map(trigger => trigger.name);
-    if (!events.some(event => PR_EVENTS.has(event)) || events.some(event => UNSAFE_EVENTS.has(event))) return [];
+    const prTriggers = workflow.triggers.filter(trigger => PR_EVENTS.has(trigger.name));
+    if (!prTriggers.length || workflow.triggers.some(trigger => UNSAFE_EVENTS.has(trigger.name))) return [];
+    if (prTriggers.some(trigger => !runsOnPush(trigger))) return [];
     if (workflow.hasTopLevelConcurrency || workflow.jobs.every(job => job.hasConcurrency)) return [];
-    const value = events.every(event => event === "pull_request") ? PULL_REQUEST_ONLY : PULL_REQUEST_SCOPED;
+    const value = workflow.triggers.every(trigger => trigger.name === "pull_request") ? PULL_REQUEST_ONLY : PULL_REQUEST_SCOPED;
     return [{
       ruleId: id, tier: "safe", path: workflow.path, savings: savings(telemetry),
       message: "Cancel in-progress runs superseded by a newer push to the same pull request",
