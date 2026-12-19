@@ -93,6 +93,8 @@ describe("missing-rust-cache", () => {
     "cargo deny check",
     "cargo metadata --format-version 1",
     "cargo --version",
+    "cargo --locked fmt --all --check",
+    "cargo -- test",
   ])("skips non-compiling cargo command %j", script => {
     expect(run(workflow(`      - run: ${script}\n`)).findings).toEqual([]);
   });
@@ -155,6 +157,9 @@ it.each([
   "echo $(cargo test)", "echo `cargo test`", "FOO=bar cargo test", "env X=y cargo test",
   "sudo cargo test", "time cargo test", "exec cargo test", "cat <<END\nhello\nEND\ncargo test",
   "cargo +nightly check --target x86_64-unknown-redox", "cargo nextest run",
+  "cargo --locked test", "cargo -v build", "cargo +nightly --locked build",
+  "cargo -Zunstable-options build", "cargo -Z unstable-options build",
+  "cargo -C crates/app check", "cargo fix --check",
 ])("detects executable cargo commands in %j", script => {
   expect(run(workflow("      - run: " + JSON.stringify(script) + "\n")).findings).toHaveLength(1);
 });

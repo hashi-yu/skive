@@ -138,6 +138,7 @@ function profileWorkflow(ordered: NonEmpty<WorkflowRun>, pricing: RunnerPricing)
     workflowId: latest.workflowId,
     path: latest.path,
     runCount: ordered.length,
+    executedRunCount: executed.length,
     prRunCount: ordered.filter(run => PR_EVENTS.has(run.event)).length,
     observedSpanDays,
     queueMs: percentile(executed.map(run => Math.max(0, run.startedAtMs - run.createdAtMs)), 50),

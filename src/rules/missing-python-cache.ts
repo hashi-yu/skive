@@ -8,8 +8,8 @@ const id = parseRuleId("missing-python-cache");
 const REQUIREMENTS = /^requirements.*\.txt$/;
 const PIP_INSTALL = /\bpip3? install\b/;
 const PIPENV_INSTALL = /\bpipenv (?:install|sync)\b/;
-const POETRY_INSTALL = /\bpoetry install\b/;
-const INSTALL = /\b(?:pip3? install|-m pip install|poetry install|pipenv (?:install|sync)|uv (?:sync|pip install))\b/;
+const POETRY_INSTALL = /\bpoetry (?:install|sync)\b/;
+const INSTALL = /\b(?:pip3? install|-m pip install|poetry (?:install|sync)|pipenv (?:install|sync)|uv (?:sync|pip install))\b/;
 // setup-python runs `poetry config`, so poetry must already be installed.
 const POETRY_SETUP = /\binstall\b.*\bpoetry\b|install\.python-poetry\.org/;
 const POETRY_ACTIONS = new Set(["snok/install-poetry", "abatilo/actions-poetry"]);

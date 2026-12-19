@@ -204,6 +204,7 @@ export interface WorkflowProfile {
   readonly workflowId: number;
   readonly path: WorkflowPath;
   readonly runCount: number;
+  readonly executedRunCount?: number;
   readonly prRunCount?: number;
   readonly observedSpanDays: number;
   readonly queueMs: number;

@@ -96,6 +96,8 @@ describe("missing-python-cache", () => {
     expect(run(pipx, files).findings[0]?.ops[0]).toMatchObject({ key: "cache", value: "poetry" });
     const action = workflow("      - uses: snok/install-poetry@v1\n" + setupPython, "      - run: poetry install\n");
     expect(run(action, files).findings[0]?.ops[0]).toMatchObject({ value: "poetry" });
+    const sync = workflow("      - run: pipx install poetry\n" + setupPython, "      - run: poetry sync\n");
+    expect(run(sync, files).findings[0]?.ops[0]).toMatchObject({ value: "poetry" });
     expect(run(workflow("      - uses: snok/install-poetry@v1\n" + setupPython, "      - run: pytest\n"), files).findings).toEqual([]);
   });
 

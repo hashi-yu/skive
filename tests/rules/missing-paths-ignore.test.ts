@@ -186,6 +186,17 @@ describe("missing-paths-ignore", () => {
     expect(run(raw).findings[0]?.savings).toEqual(unmeasured);
     expect(run(raw, { kind: "live", repoProfile }).findings[0]?.savings).toEqual(unmeasured);
     expect(run(raw, live({ runCount: 1 })).findings[0]?.savings).toEqual(unmeasured);
+    expect(run(raw, live({ runCount: 10, executedRunCount: 1 })).findings[0]?.savings).toEqual(unmeasured);
     expect(run(raw, live({ executionMs: 0 })).findings[0]?.savings).toEqual(unmeasured);
+  });
+
+  it("scales monthly savings by executedRunCount rather than 0-job runs", () => {
+    const savings = run(workflow(" push"), live({ runCount: 10, executedRunCount: 2, observedSpanDays: 7 })).findings[0]?.savings;
+    const minutes = 0.1 * 10 * (2 * 30 / 7);
+    expect(savings).toEqual({
+      kind: "estimated",
+      monthly: { minutes: expect.closeTo(minutes, 10), usd: expect.closeTo(minutes * 0.008, 10) },
+      basis: "assumes 10% of runs only change Markdown or docs/ files; measured execution p50 600.0s over 2 runs at linux runner rates",
+    });
   });
 });
