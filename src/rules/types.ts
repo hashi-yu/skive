@@ -178,14 +178,15 @@ export function estimateStepCacheSavings(
 ): SavingsEstimate {
   if (telemetry.kind === "offline") return { kind: "offline-unmeasured" };
   const profile = telemetry.workflowProfile;
-  if (!profile || profile.runCount < 2) return { kind: "offline-unmeasured" };
+  const executedRuns = profile?.executedRunCount ?? profile?.runCount ?? 0;
+  if (!profile || executedRuns < 2) return { kind: "offline-unmeasured" };
   // A matrix leg is reported as "<job name> (<matrix values>)".
   const steps = profile.steps.filter(step =>
     (jobName === undefined || step.jobName === jobName || step.jobName.startsWith(`${jobName} (`))
     && stepPattern.test(step.stepName));
   if (!steps.length) return { kind: "offline-unmeasured" };
   const p50Ms = steps.reduce((total, step) => total + step.p50Ms, 0);
-  const monthlyRuns = profile.runCount * (30 / Math.max(7, profile.observedSpanDays));
+  const monthlyRuns = executedRuns * (30 / Math.max(7, profile.observedSpanDays));
   const minutesPerMs = reductionFactor * monthlyRuns / 60_000;
   const minutes = p50Ms * minutesPerMs;
   const usd = steps.reduce((total, step) =>
@@ -193,6 +194,6 @@ export function estimateStepCacheSavings(
   return {
     kind: "estimated",
     monthly: { minutes, usd },
-    basis: `${basisLabel}; measured p50 ${(p50Ms / 1000).toFixed(1)}s across ${steps.length} step(s) over ${profile.runCount} runs`,
+    basis: `${basisLabel}; measured p50 ${(p50Ms / 1000).toFixed(1)}s across ${steps.length} step(s) over ${executedRuns} runs`,
   };
 }

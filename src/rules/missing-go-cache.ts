@@ -14,8 +14,9 @@ function majorVersion(uses: string | undefined) {
 
 function evaluateStep({ workflow, repoFiles, telemetry }: RuleContext, job: ParsedJob, step: ParsedStep): Finding[] {
   if (actionRepo(step.uses) !== "actions/setup-go" || step.with?.["cache"] !== undefined) return [];
-  // setup-go@v4 and later cache by default.
-  if ((majorVersion(step.uses) ?? 0) >= 4) return [];
+  // setup-go@v4 and later cache by default; SHA or branch refs fail closed because modern workflows pin v4+.
+  const major = majorVersion(step.uses);
+  if (major === undefined || major >= 4) return [];
   const dir = cacheDependencyDir(job, step);
   // setup-go@v3 fails the step when its cache key file is missing, so require both module files.
   if (dir === undefined || !hasFileInDir(repoFiles, dir, "go.mod") || !hasFileInDir(repoFiles, dir, "go.sum")) return [];

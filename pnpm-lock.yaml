@@ -7,10 +7,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      yaml:
-        specifier: ^2.8.1
-        version: 2.9.1
     devDependencies:
       '@types/node':
         specifier: ^20.19.0
@@ -24,6 +20,9 @@ importers:
       vitest:
         specifier: ^4.0.0
         version: 4.1.12(@types/node@20.19.43)(vite@8.4.4(@types/node@20.19.43)(esbuild@0.28.2)(yaml@2.9.1))
+      yaml:
+        specifier: ^2.8.1
+        version: 2.9.1
 
 packages:
 

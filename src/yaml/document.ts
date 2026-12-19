@@ -87,11 +87,19 @@ function parseJob(id: string, node: unknown, directory: string | undefined): Par
   };
 }
 
+function triggerTypes(config: unknown): readonly string[] | undefined {
+  const types = field(config, "types");
+  if (isSeq(types)) return types.items.map(stringValue).filter(item => item !== undefined);
+  const single = stringValue(types);
+  return single === undefined ? undefined : [single];
+}
+
 function parseTriggers(on: unknown): WorkflowTrigger[] {
   if (isMap(on)) return entries(on).map(([name, config]) => ({
     name,
     hasPaths: isMap(config) && config.has("paths"),
     hasPathsIgnore: isMap(config) && config.has("paths-ignore"),
+    ...optional("types", triggerTypes(config)),
   }));
   return (isSeq(on) ? on.items : [on]).flatMap(item => {
     const name = stringValue(item);

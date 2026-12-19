@@ -21,16 +21,17 @@ function dominantOs(jobs: readonly ParsedJob[], pricing: RunnerPricing): RunnerO
 function savings(telemetry: TelemetryContext, jobs: readonly ParsedJob[]): SavingsEstimate {
   if (telemetry.kind === "offline") return { kind: "offline-unmeasured" };
   const profile = telemetry.workflowProfile;
-  if (!profile || profile.runCount < 2 || profile.executionMs <= 0) return { kind: "offline-unmeasured" };
+  const executedRuns = profile?.executedRunCount ?? profile?.runCount ?? 0;
+  if (!profile || executedRuns < 2 || profile.executionMs <= 0) return { kind: "offline-unmeasured" };
   const { pricing } = telemetry.repoProfile;
   const os = dominantOs(jobs, pricing);
-  const monthlyRuns = profile.runCount * (30 / Math.max(7, profile.observedSpanDays));
+  const monthlyRuns = executedRuns * (30 / Math.max(7, profile.observedSpanDays));
   const minutes = DOCS_ONLY_SHARE * (profile.executionMs / 60_000) * monthlyRuns;
   return {
     kind: "estimated",
     monthly: { minutes, usd: minutes * pricing[os].usdPerMinute },
     basis: `assumes 10% of runs only change Markdown or docs/ files; measured execution p50 `
-      + `${(profile.executionMs / 1000).toFixed(1)}s over ${profile.runCount} runs at ${os} runner rates`,
+      + `${(profile.executionMs / 1000).toFixed(1)}s over ${executedRuns} runs at ${os} runner rates`,
   };
 }
 

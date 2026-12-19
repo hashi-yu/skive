@@ -45,6 +45,7 @@ export interface WorkflowTrigger {
   readonly name: string;
   readonly hasPaths: boolean;
   readonly hasPathsIgnore: boolean;
+  readonly types?: readonly string[];
 }
 
 type StepInput = string | boolean | number;
@@ -203,6 +204,7 @@ export interface WorkflowProfile {
   readonly workflowId: number;
   readonly path: WorkflowPath;
   readonly runCount: number;
+  readonly executedRunCount?: number;
   readonly prRunCount?: number;
   readonly observedSpanDays: number;
   readonly queueMs: number;

@@ -74,3 +74,10 @@ jobs:
           git tag -f "${GITHUB_REF_NAME}"
           git tag -f "${MAJOR}"
           git push --force origin "refs/tags/${GITHUB_REF_NAME}" "refs/tags/${MAJOR}"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag
+          fi

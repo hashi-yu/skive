@@ -173,6 +173,9 @@ describe("createGitHubClient", () => {
               apiRun({ id: "104" }),
               apiRun({ id: 105, created_at: "yesterday" }),
               apiRun({ id: 106, status: "in_progress" }),
+              apiRun({ id: 107, conclusion: "action_required" }),
+              apiRun({ id: 108, conclusion: "skipped" }),
+              apiRun({ id: 109, conclusion: "stale" }),
             ],
           });
         }
@@ -226,7 +229,7 @@ describe("createGitHubClient", () => {
         },
         {
           id: 103, workflowId: 11, path: ci, event: "push", headBranch: "main", conclusion: "success",
-          createdAtMs: utc("07:00:00"), startedAtMs: utc("07:00:00"), completedAtMs: utc("07:10:00"),
+          createdAtMs: utc("07:00:00"), startedAtMs: utc("07:00:00"), completedAtMs: utc("07:00:00"),
           jobs: [],
         },
       ];

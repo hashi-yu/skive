@@ -9,12 +9,13 @@ const path = parseWorkflowPath(".github/workflows/ci.yml");
 const offline: TelemetryContext = { kind: "offline" };
 const goFiles = ["go.mod", "go.sum"];
 
-function live(steps: StepMetrics[], runCount = 8): TelemetryContext {
+function live(steps: StepMetrics[], runCount = 8, executedRunCount?: number): TelemetryContext {
   return {
     kind: "live",
     repoProfile: { repo: parseRepoSlug("acme/app"), pricing: DEFAULT_RUNNER_PRICING, workflows: [] },
     workflowProfile: {
-      workflowId: 1, path, runCount, observedSpanDays: 10, queueMs: 0, executionMs: 300_000, steps,
+      workflowId: 1, path, runCount, ...(executedRunCount === undefined ? {} : { executedRunCount }),
+      observedSpanDays: 10, queueMs: 0, executionMs: 300_000, steps,
       supersededWaste: { minutes: 0, usd: 0 },
     },
   };
@@ -72,16 +73,19 @@ describe("missing-go-cache", () => {
     expect(result.raw).toContain("      - uses: actions/setup-go@v3\n        with:\n          cache: true\n      - run: go test");
   });
 
-  it.each(["v1", "v2", "v3", "v3.5.0", "V3", "0aaccfd150d50ccaeb58ebd88d36e91967a5f35b", "main", "v4-beta"])(
+  it.each(["v1", "v2", "v3", "v3.5.0", "V3"])(
     "detects setup-go@%s, which does not cache by default",
     ref => {
       expect(run(workflow(`      - uses: actions/setup-go@${ref}\n`)).findings).toHaveLength(1);
     },
   );
 
-  it.each(["v4", "v4.1.0", "v5", "V5", "v10"])("skips setup-go@%s, which caches by default", ref => {
-    expect(run(workflow(`      - uses: actions/setup-go@${ref}\n`)).findings).toEqual([]);
-  });
+  it.each(["v4", "v4.1.0", "v5", "V5", "v10", "0aaccfd150d50ccaeb58ebd88d36e91967a5f35b", "main", "v4-beta"])(
+    "skips setup-go@%s, which caches by default or cannot be proven pre-v4",
+    ref => {
+      expect(run(workflow(`      - uses: actions/setup-go@${ref}\n`)).findings).toEqual([]);
+    },
+  );
 
   it("points cache-dependency-path at go.sum under the working directory", () => {
     const raw = workflow(setupGo, "\n    defaults:\n      run:\n        working-directory: ./svc");
@@ -124,6 +128,17 @@ describe("missing-go-cache", () => {
       basis: expect.stringContaining("measured p50 180.0s across 1 step(s) over 8 runs"),
     });
     expect(run(workflow(setupGo), goFiles, live([], 1)).findings[0]?.savings).toEqual({ kind: "offline-unmeasured" });
+    expect(run(workflow(setupGo), goFiles, live([
+      { jobName: "test", stepName: "Run go test ./...", sampleCount: 1, p50Ms: 180_000, p95Ms: 180_000 },
+    ], 10, 1)).findings[0]?.savings).toEqual({ kind: "offline-unmeasured" });
+    const twoExecuted = 3 * 0.3 * 2 * (30 / 10);
+    expect(run(workflow(setupGo), goFiles, live([
+      { jobName: "test", stepName: "Run go test ./...", sampleCount: 2, p50Ms: 180_000, p95Ms: 200_000 },
+    ], 10, 2)).findings[0]?.savings).toEqual({
+      kind: "estimated",
+      monthly: { minutes: expect.closeTo(twoExecuted, 6), usd: expect.closeTo(twoExecuted * 0.008, 6) },
+      basis: expect.stringContaining("over 2 runs"),
+    });
     expect(run(workflow(setupGo)).findings[0]?.savings).toEqual({ kind: "offline-unmeasured" });
   });
 });
